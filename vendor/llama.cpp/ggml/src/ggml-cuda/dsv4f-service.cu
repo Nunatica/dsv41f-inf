@@ -4,6 +4,7 @@
 #include "ggml-backend-moe-cache.h"
 #include "../ggml-dsv4f-cache-policy.h"
 #include "../ggml-dsv4f-routing.h"
+#include "../ggml-dsv4f-tail-skip.h"
 #include "../ggml-dsv4f-warm-start.h"
 #include "../ggml-dsv4f-timeline.h"
 #include "mmvq.cuh"
@@ -39,7 +40,7 @@ std::mutex cpu_lane_mutex;
 struct alignas(64) request {
     volatile unsigned long long seq,done,consumed;
     int layer,nk,single,kind,bank;
-    uint64_t hits,prefetch_hits;
+    uint64_t hits,prefetch_hits,skipped;
     float limit;
     int32_t ids[MAX_USED];
     float weights[MAX_USED],x[MAX_EMBD],answer[MAX_EMBD];
@@ -56,7 +57,9 @@ __global__ void route(request * ring,unsigned long long * sequence,int * table,i
                       const float * x,const int32_t * ids,const float * weights,int weight_stride,
                       int layer,int ne,int nk,float limit,int32_t * plan,float * plan_w,unsigned long long * issued,
                       int * speculative,bool single,bool skip_no_miss,
-                      const char * mapping,size_t map_stride,int32_t * local_ids,float * local_weights) {
+                      const char * mapping,size_t map_stride,int32_t * local_ids,float * local_weights,
+                      int tail_rank,int nt,const int32_t * pass_ids,size_t id_token_stride,
+                      const float * pass_weights,size_t pass_weight_stride,size_t weight_token_stride) {
     __shared__ unsigned long long seq;
     __shared__ uint64_t mask;
     if(threadIdx.x==0) {
@@ -64,7 +67,7 @@ __global__ void route(request * ring,unsigned long long * sequence,int * table,i
         request * r=ring+(seq%RING);
         const unsigned long long previous=seq>RING?seq-RING:0;
         while(r->consumed!=previous) { /* GPU queue cannot overwrite an unconsumed request. */ }
-        r->layer=layer;r->nk=nk;r->limit=limit;r->single=single;r->kind=0;r->prefetch_hits=0;
+        r->layer=layer;r->nk=nk;r->limit=limit;r->single=single;r->kind=0;r->prefetch_hits=0;r->skipped=0;
         for(int i=0;i<nk;++i) {
             int eid=ids[i];float weight=weights[i*weight_stride];
             if constexpr(mapped) {
@@ -83,17 +86,19 @@ __global__ void route(request * ring,unsigned long long * sequence,int * table,i
             plan[i]=slot;plan_w[i]=weight;
             r->ids[i]=eid;r->weights[i]=plan_w[i];
             if(slot>=0 || plan_w[i]==0)mask|=uint64_t(1)<<i;
+            else if(ggml_dsv4f_tail_only(ids[i],i,tail_rank,nk,nt,pass_ids,id_token_stride,
+                        pass_weights,pass_weight_stride,weight_token_stride))r->skipped|=uint64_t(1)<<i;
         }
         r->hits=mask;
         // Retain ordered cache observations, but publish no CPU job/answer
-        // dependency when every nonzero route can execute on the GPU.
-        if(skip_no_miss && mask==((uint64_t(1)<<nk)-1)) {
+        // dependency when every route is cached, masked out, or tail-skipped.
+        if(skip_no_miss && (mask|r->skipped)==((uint64_t(1)<<nk)-1)) {
             r->kind=2;*issued=0;
         }
     }
     __syncthreads();
     request * r=ring+(seq%RING);
-    if(mask!=((uint64_t(1)<<nk)-1))for(int i=threadIdx.x;i<ne;i+=blockDim.x)r->x[i]=x[i];
+    if((mask|r->skipped)!=((uint64_t(1)<<nk)-1))for(int i=threadIdx.x;i<ne;i+=blockDim.x)r->x[i]=x[i];
     __threadfence_system();__syncthreads();
     if(threadIdx.x==0){r->seq=seq;__threadfence_system();}
 }
@@ -293,6 +298,8 @@ class service {
     bool configured=false;
     bool poll=true;
     bool skip_no_miss=false;
+    int tail_rank=5,tail_max_tokens=16;
+    uint64_t tail_rows=0;
     bool host_lookahead=false;
     uint64_t host_lookahead_planes=0;
     struct join_args {service * owner=nullptr;int nt=0;};
@@ -509,8 +516,9 @@ class service {
             const bool observation=r->kind==2;
             if(!observation) {
                 const uint64_t all=(uint64_t(1)<<r->nk)-1;
+                const uint64_t resolved=r->hits|r->skipped;
                 std::unique_lock<std::mutex> cpu_lane(cpu_lane_mutex,std::defer_lock);
-                if(r->hits!=all) {
+                if(resolved!=all) {
                     const uint64_t wait_start=profile?service_ns():0;
                     {dsv4f_timeline::scope waiting("wait/cpu_lane");cpu_lane.lock();}
                     if(profile)cpu_lane_wait.add(service_ns()-wait_start);
@@ -518,7 +526,7 @@ class service {
                 const auto start=std::chrono::steady_clock::now();
                 {
                 dsv4f_timeline::scope span(gt==GGML_TYPE_Q3_K?"experts/q3_K":gt==GGML_TYPE_Q2_0?"experts/q2_0":gt==GGML_TYPE_PTQ1_0?"experts/ptq1_0":"experts/other");
-                if(r->hits!=all)ggml_dsv4f_cpu_experts(&layer.g,&layer.u,&layer.d,r->x,r->ids,r->weights,r->nk,r->hits,r->limit,r->answer);
+                if(resolved!=all)ggml_dsv4f_cpu_experts(&layer.g,&layer.u,&layer.d,r->x,r->ids,r->weights,r->nk,resolved,r->limit,r->answer);
                 else std::fill_n(r->answer,ne,0.f);
                 }
                 const auto end=service_clock::now();
@@ -537,6 +545,7 @@ class service {
             {std::lock_guard<std::mutex> lock(mutex);
                 ++requests;
                 skipped_jobs+=observation;
+                tail_rows+=__builtin_popcountll(r->skipped);
                 int keys[MAX_USED],active[MAX_USED],misses[MAX_USED],nactive=0,nmiss=0;
                 for(int i=0;i<r->nk;++i){
                     keys[i]=r->layer*MAX_EXPERTS+r->ids[i];
@@ -544,13 +553,14 @@ class service {
                     // They must not inflate hit counters or heat dummy expert zero.
                     if(r->weights[i]==0)continue;
                     active[nactive++]=keys[i];hits+=(r->hits>>i)&1;
-                    if(!((r->hits>>i)&1))misses[nmiss++]=keys[i];
+                    if(!(((r->hits|r->skipped)>>i)&1))misses[nmiss++]=keys[i];
                 }
                 routes+=nactive;
                 policy.observe(active,nactive);
                 if(trace){std::fprintf(trace,"R %llu",(unsigned long long)r->hits);for(int i=0;i<r->nk;++i)std::fprintf(trace," %d",keys[i]);std::fprintf(trace,"\n");}
                 admit(misses,nmiss);
                 if(lookahead && requests%4300==0)print_lookahead();
+                if(tail_rank && requests%4300==0)print_tail_skip();
                 if(requests%4300==0)std::fprintf(stderr,"[dsv4f-service] routes=%llu hit=%.2f%% cpu_ms/token=%.3f admissions=%llu copy_mib=%.2f queued=%zu format=%s\n",(unsigned long long)routes,100.*hits/std::max<uint64_t>(routes,1),(v41?double(layers.size()):43.)*cpu_ms/requests,(unsigned long long)admissions,double(admit_bytes)/(1<<20),queue.size(),ggml_type_name(gt));
             }
             std::atomic_thread_fence(std::memory_order_release);r->consumed=next;++next;
@@ -652,6 +662,10 @@ class service {
             self.callback_tail.add(returned-std::max(entry,done));
         }
     }
+    void print_tail_skip() const {
+        std::fprintf(stderr,"[dsv4f-tail-skip] format=%s rank=%d skipped_rows=%llu routes=%llu (no renormalization)\n",
+            ggml_type_name(gt),tail_rank,(unsigned long long)tail_rows,(unsigned long long)routes);
+    }
     void init(const ggml_tensor * g,const ggml_tensor * u,const ggml_tensor * d,int nk) {
         if(host){GGML_ASSERT(g->type==gt && u->type==ut && d->type==dt && g->ne[0]==ne && g->ne[1]==nf);return;}
         const char * cache_mode=std::getenv("DSV4F_CACHE_POLICY");if(!cache_mode)cache_mode="legacy";
@@ -693,6 +707,15 @@ class service {
         const char * skip=std::getenv("DSV4F_SKIP_NO_MISS");
         if(skip && std::strcmp(skip,"0") && std::strcmp(skip,"1"))throw std::runtime_error("DSV4F_SKIP_NO_MISS must be 0 or 1");
         skip_no_miss=skip && !std::strcmp(skip,"1");
+        auto tail_setting=[](const char * name,int fallback,int minimum,int maximum) {
+            const char * value=std::getenv(name);if(!value)return fallback;
+            char * end=nullptr;const long v=std::strtol(value,&end,10);
+            if(end==value || *end || v<minimum || v>maximum)throw std::runtime_error(std::string("invalid tail skip setting: ")+name);
+            return int(v);
+        };
+        tail_rank=tail_setting("DSV4F_TAIL_SKIP",5,0,MAX_USED-1);
+        tail_max_tokens=tail_setting("DSV4F_TAIL_SKIP_MAX_TOKENS",16,1,16384);
+        if(tail_rank)std::fprintf(stderr,"[dsv4f-tail-skip] rank=%d max_tokens=%d; approximate main-model cache misses only\n",tail_rank,tail_max_tokens);
         for(int t=0;t<4;++t)joins[t]={this,t+1};
         const char * wait=std::getenv("DSV4F_SERVICE_WAIT");
         if(wait && std::strcmp(wait,"legacy") && std::strcmp(wait,"notify"))throw std::runtime_error("DSV4F_SERVICE_WAIT must be legacy or notify");
@@ -970,6 +993,7 @@ public:
         if(skip_no_miss)drain();
         {std::lock_guard<std::mutex> lock(wake_mutex);stop.store(true,std::memory_order_release);}copies.notify_all();answered.notify_all();ready.notify_all();worker.join();loader.join();if(lookahead_loader.joinable())lookahead_loader.join();
         print_lookahead();
+        if(tail_rank)print_tail_skip();
         if(host_lookahead)std::fprintf(stderr,"[dsv4f-ram-prefetch] format=%s submitted_planes=%llu\n",ggml_type_name(gt),(unsigned long long)host_lookahead_planes);
         guard.reset();guard_hits=guard_cancelled=guard_reclaim_denied=guard_compacted=0;
         if(profile)print_callback_profile();
@@ -993,7 +1017,7 @@ public:
         early_armed_batches=early_skipped_batches=early_batches=early_candidates=early_matches=early_actual=early_ready=early_matched_ready=early_actual_miss=early_matched_miss=early_new_candidates=early_cached_candidates=0;forecast.fill(-1);for(auto & history:last_routes)history.clear();
         predictions=forecast_used=forecast_missed=forecast_consumed=prefetch_copies=prefetch_hits=prefetch_timely=prefetch_rejected=prefetch_failed=0;prefetch_copy_us=0;
         completed=0;descriptor_time={};expert_time={};publish_time={};post_time={};sleep_time={};detect_bound={};idle_cpu={};callback_time={};callback_detect={};callback_tail={};callbacks=callbacks_pending=callbacks_unseen=0;
-        skipped_jobs=skipped_callbacks=0;skip_no_miss=false;host_lookahead=false;host_lookahead_planes=0;
+        skipped_jobs=skipped_callbacks=tail_rows=0;skip_no_miss=false;host_lookahead=false;host_lookahead_planes=0;
         for(auto & t:timing){t.seen=0;t.done=0;}
     }
     void invalidate(const void * base,size_t bytes) {
@@ -1136,12 +1160,16 @@ public:
         CUDA_CHECK(cudaGetLastError());
     }
     void route_one(ggml_backend_cuda_context & ctx,ggml_tensor * dst,int token_index,int32_t * route_plan,float * route_weights,bool single,
+                   const ggml_tensor * pass_ids,const ggml_tensor * pass_weights,int nt,
                    const ggml_tensor * mapping=nullptr,int32_t * local_ids=nullptr,float * local_weights=nullptr) {
         const auto * g=dst->src[3],*u=dst->src[4],*d=dst->src[5];init(g,u,d,dst->src[1]->ne[0]);
         const int layer=descriptor_id(g,u,d);
         float limit;std::memcpy(&limit,&dst->op_params[8],sizeof(limit));const int nk=dst->src[1]->ne[0];auto stream=ctx.stream();
-        if(mapping)route<true><<<1,256,0,stream>>>(device,seq,table,readers,(const float*)dst->src[0]->data,(const int32_t*)dst->src[1]->data,(const float*)dst->src[2]->data,dst->src[2]->nb[1]/sizeof(float),layer,ne,nk,limit,route_plan,route_weights,issued+token_index,speculative,single,skip_no_miss,(const char *)mapping->data,mapping->nb[1],local_ids,local_weights);
-        else route<false><<<1,256,0,stream>>>(device,seq,table,readers,(const float*)dst->src[0]->data,(const int32_t*)dst->src[1]->data,(const float*)dst->src[2]->data,dst->src[2]->nb[1]/sizeof(float),layer,ne,nk,limit,route_plan,route_weights,issued+token_index,speculative,single,skip_no_miss,nullptr,0,nullptr,nullptr);
+        // The full pass is available on-device before any token publishes.
+        // Keep global rank through format masking; never prune the MTP draft.
+        const int rank=nt<=tail_max_tokens && std::strncmp(g->name,"mtp.",4)!=0?tail_rank:0;
+        if(mapping)route<true><<<1,256,0,stream>>>(device,seq,table,readers,(const float*)dst->src[0]->data,(const int32_t*)dst->src[1]->data,(const float*)dst->src[2]->data,dst->src[2]->nb[1]/sizeof(float),layer,ne,nk,limit,route_plan,route_weights,issued+token_index,speculative,single,skip_no_miss,(const char *)mapping->data,mapping->nb[1],local_ids,local_weights,rank,nt,(const int32_t *)pass_ids->data,pass_ids->nb[1],(const float *)pass_weights->data,pass_weights->nb[1],pass_weights->nb[2]);
+        else route<false><<<1,256,0,stream>>>(device,seq,table,readers,(const float*)dst->src[0]->data,(const int32_t*)dst->src[1]->data,(const float*)dst->src[2]->data,dst->src[2]->nb[1]/sizeof(float),layer,ne,nk,limit,route_plan,route_weights,issued+token_index,speculative,single,skip_no_miss,nullptr,0,nullptr,nullptr,rank,nt,(const int32_t *)pass_ids->data,pass_ids->nb[1],(const float *)pass_weights->data,pass_weights->nb[1],pass_weights->nb[2]);
     }
     void prepare(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
         const int nk=dst->src[1]->ne[0];
@@ -1156,10 +1184,10 @@ public:
             auto * local_ids=mapping?plan:nullptr;
             auto * local_weights=mapping?(float *)(plan+nk):nullptr;
             if(mapping)plan+=2*nk;
-            route_one(ctx,&token,t,plan,(float *)(plan+nk),dst->ne[1]==1,mapping,local_ids,local_weights);
+            route_one(ctx,&token,t,plan,(float *)(plan+nk),dst->ne[1]==1,dst->src[1],dst->src[2],dst->ne[1],mapping,local_ids,local_weights);
         }
     }
-    void enqueue_one(ggml_backend_cuda_context & ctx,ggml_tensor * dst,int token_index,bool single) {
+    void enqueue_one(ggml_backend_cuda_context & ctx,ggml_tensor * dst,int token_index,bool single,const ggml_tensor * pass_ids,const ggml_tensor * pass_weights,int nt) {
         const auto * g=dst->src[3],*u=dst->src[4],*d=dst->src[5];init(g,u,d,dst->src[1]->ne[0]);
         const int nk=dst->src[1]->ne[0];float limit;std::memcpy(&limit,&dst->op_params[8],sizeof(limit));
         auto stream=ctx.stream();auto * plan=this->plan;auto * weights=this->weights;
@@ -1167,7 +1195,7 @@ public:
             plan=(int32_t *)((char *)dst->src[6]->data+token_index*dst->src[6]->nb[1]);
             if(dst->src[6]->src[6])plan+=2*nk;
             weights=(float *)(plan+nk);
-        } else route_one(ctx,dst,token_index,plan,weights,single);
+        } else route_one(ctx,dst,token_index,plan,weights,single,pass_ids,pass_weights,nt);
         if(slots.empty() && !fused_mxfp4){
             // No space for a complete expert: keep the GPU service/routing and
             // compute all routed experts on the CPU, without a fatal assertion.
@@ -1206,7 +1234,7 @@ public:
             w.data=(char*)w.data+t*w.nb[2]; w.ne[2]=1;
             token.data=(char*)dst->data+t*dst->nb[1]; token.ne[1]=1;
             token.src[0]=&x; token.src[1]=&ids; token.src[2]=&w;
-            enqueue_one(ctx,&token,t,dst->ne[1]==1);
+            enqueue_one(ctx,&token,t,dst->ne[1]==1,dst->src[1],dst->src[2],dst->ne[1]);
         }
         if(!dst->op_params[10])finish(ctx,dst);
     }
