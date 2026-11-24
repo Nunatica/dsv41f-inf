@@ -44,6 +44,15 @@ void alias(gguf_context * ctx,const char * dest,const char * source,size_t count
     }
 }
 }
+bool dsv4f_exported_metadata(const gguf_context * ctx) {
+    const int id=gguf_find_key(ctx,"dsv4f.export.version");
+    if(id<0)return false;
+    const int external=gguf_find_key(ctx,"dsv4f.export.engram_external");
+    if(gguf_get_kv_type(ctx,id)!=GGUF_TYPE_UINT32 || gguf_get_val_u32(ctx,id)!=1 ||
+       external<0 || gguf_get_kv_type(ctx,external)!=GGUF_TYPE_BOOL || !gguf_get_val_bool(ctx,external))
+        throw std::runtime_error("unsupported or invalid dsv4f exported model metadata");
+    return true;
+}
 void dsv4f_native_metadata(gguf_context * ctx) {
     const int arch=key(ctx,"general.architecture");
     if(std::strcmp(gguf_get_val_str(ctx,arch),"deepseek41"))throw std::runtime_error("Q4_K_XL filename requires deepseek41 architecture");

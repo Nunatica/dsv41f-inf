@@ -1,4 +1,5 @@
 #include "direct-weights.h"
+#include "resident-fit.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend-moe-cache.h"
 #include "ggml-dsv4f-routing.h"
@@ -793,7 +794,7 @@ void get_tensor(ggml_backend_buffer_t,const ggml_tensor * t,void * output,size_t
 }
 }
 uint64_t dsv4f_ram_budget(){return env_mib("DSV4F_RAM_BUDGET_MIB",0);}
-bool dsv4f_direct_weights_enabled(){return dsv4f_ram_budget()!=0;}
+bool dsv4f_direct_weights_enabled(){return dsv4f_ram_budget()!=0 && !dsv4f_resident_fit_enabled();}
 uint64_t dsv4f_load_pipeline_bytes() {
     const uint64_t bytes=env_mib("DSV4F_LOAD_PIPELINE_MIB",1024*MiB);
     if(bytes>65536*MiB)throw std::runtime_error("DSV4F_LOAD_PIPELINE_MIB must be an integer in 0..65536");

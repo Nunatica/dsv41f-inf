@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-# Zero keeps the original resident loader; a positive process-tree budget enables tiering.
+export DSV4F_RAM_FIT=${DSV4F_RAM_FIT:-0}
+case "$DSV4F_RAM_FIT" in 0|1) ;; *) echo 'DSV4F_RAM_FIT must be 0 or 1.' >&2; exit 1;; esac
+# Zero keeps the original resident loader; positive budgets enable tiering
+# unless RAM_FIT requantizes retained experts into resident host buffers.
 #export DSV4F_RAM_BUDGET_MIB=${DSV4F_RAM_BUDGET_MIB:-0}
 export DSV4F_RAM_BUDGET_MIB=${DSV4F_RAM_BUDGET_MIB:-184320}
 export DSV4F_RAM_RESERVE_MIB=${DSV4F_RAM_RESERVE_MIB:-1024}
@@ -287,7 +290,7 @@ load_mode=dio
 args=(--model "$MODEL" --ctx-size "$CTX_SIZE" --cache-type-k q8_0 --cache-type-v q8_0
       --load-mode "$load_mode" --lazy-mode off --no-repack --cpu-moe --n-gpu-layers 999 --fit off
       --threads "$DSV4F_CPU_THREADS" --threads-batch "$DSV4F_CPU_THREADS"
-      --batch-size "${BATCH_SIZE:-10240}" --ubatch-size "${UBATCH_SIZE:-10240}"
+      --batch-size "${BATCH_SIZE:-9216}" --ubatch-size "${UBATCH_SIZE:-9216}"
       --flash-attn on --parallel 1 --cache-ram 0 --host "$HOST" --port "$PORT" --api-key "$API_KEY"
       --jinja --chat-template-file "$ROOT/models/dsv41f.jinja" --reasoning off --reasoning-budget -1 --no-context-shift
       --alias dsv4f --ui --path "$ROOT/web")
@@ -306,6 +309,11 @@ if [[ ${1:-} == --dry-run ]]; then
     echo "Adaptive expert pruning: $DSV4F_ADAPTIVE_PRUNING% routed expert memory target (differential per layer)"
     echo "Allocation/read pipeline: $DSV4F_LOAD_PIPELINE_MIB MiB (0: disabled)"
     echo "Expert RAM preload: $DSV4F_RAM_PRELOAD (requires a positive RAM budget)"
+    echo "VRAM expert-cache ceilings (MiB): total=$DSV4F_EXPERT_CACHE_MIB Q3_K=$DSV4F_V41_CACHE_Q3_MIB Q2_0=$DSV4F_V41_CACHE_Q2_MIB PTQ1_0=$DSV4F_V41_CACHE_PTQ_MIB"
+    echo "VRAM headroom/guard (MiB): $DSV4F_VRAM_HEADROOM_MIB/$DSV4F_VRAM_GUARD_MIB"
+    if [[ $DSV4F_RAM_FIT == 1 ]]; then
+        python3 "$ROOT/scripts/fit_plan.py" "$MODEL" "$DSV4F_IMATRIX"
+    fi
     printf '%q ' "$BUILD_DIR/bin/dsv4f-server" "${args[@]}" "${@:2}"
     printf '\n'
     exit 0

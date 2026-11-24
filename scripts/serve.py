@@ -46,6 +46,13 @@ def main():
     if budget:
         child_env['DSV4F_RAM_BUDGET_MIB'] = str(budget // (1 << 20))
     pruning = int(os.environ.get('DSV4F_ADAPTIVE_PRUNING', '0'))
+    fit = os.environ.get('DSV4F_RAM_FIT', '0') == '1'
+    fit_report = opts.state_dir / f'resident-fit-{os.getpid()}.json'
+    if fit:
+        if not budget:
+            raise RuntimeError('Resident RAM fit requires a positive enforced RAM budget')
+        child_env['DSV4F_FIT_REPORT'] = str(fit_report.resolve())
+        fit_report.unlink(missing_ok=True)
     skipped_bytes = resident_pruned_bytes(info, pruning) if not budget else 0
     info['resident_expert_bytes'] = info['expert_bytes'] - skipped_bytes
     info['pruned_expert_bytes'] = skipped_bytes
@@ -61,6 +68,8 @@ def main():
     url = f"http://{host}:{os.environ.get('PORT', '8080')}"
     print(f"[dsv4f] {info['name']}: {info['model_bytes']/(1<<30):.2f} GiB in {len(info['shards'])} shards", flush=True)
     mode = f'VRAM/RAM/O_DIRECT SSD; process RAM cap={budget/(1<<30):.2f} GiB' if budget else 'resident loading (no mmap/lazy)'
+    if fit:
+        mode = f'imatrix resident RAM fit; Engram on O_DIRECT SSD; process RAM cap={budget/(1<<30):.2f} GiB'
     print(f'[dsv4f] swap forbidden; {mode}; log: {logfile}', flush=True)
     # Verbose GGUF tokenizer metadata can contain non-UTF-8 token bytes.
     child = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -96,15 +105,25 @@ def main():
                 except (URLError, TimeoutError, ValueError):
                     ready = False
                 if ready:
+                    if fit:
+                        report = json.loads(fit_report.read_text())
+                        if report['budget_bytes'] != budget or report['weight_bytes'] + report['reserve_bytes'] > budget:
+                            raise RuntimeError('Resident RAM fit plan exceeds the effective budget')
+                        if status.get('VmRSS', 0) < report['resident_expert_bytes'] * 0.97:
+                            raise RuntimeError('Resident RAM fit weights are not fully resident')
+                        info['resident_fit'] = report
+                        info['resident_expert_bytes'] = report['resident_expert_bytes']
+                        info['pruned_expert_bytes'] = info['expert_bytes'] - report['source_retained_expert_bytes']
                     if not budget and status.get('VmRSS', 0) < info['resident_expert_bytes']*0.97:
                         raise RuntimeError(f"Resident RSS {status.get('VmRSS',0)/(1<<30):.2f} GiB is smaller than active routed weights {info['resident_expert_bytes']/(1<<30):.2f} GiB")
                     verified = True
                     state = {**info, 'pid': child.pid, 'supervisor_pid': os.getpid(), 'url': url,
                              'log': str(logfile), 'command': cmd, 'memory': status,
-                             'memory_budget_bytes': budget, 'requested_memory_budget_bytes': requested_budget, 'memory_tiers': 'vram/ram/direct-ssd' if budget else 'resident',
+                             'memory_budget_bytes': budget, 'requested_memory_budget_bytes': requested_budget, 'memory_tiers': 'resident-fit/engram-ssd' if fit else 'vram/ram/direct-ssd' if budget else 'resident',
                              'cgroup': memory_state(),
                              'engine_options': {k: child_env[k] for k in (
                                  'DSV4F_RAM_BUDGET_MIB', 'DSV4F_RAM_RESERVE_MIB', 'DSV4F_RAM_CACHE_MIB', 'DSV4F_RAM_UNLOCK_IO', 'DSV4F_RAM_PRELOAD', 'DSV4F_LOAD_PIPELINE_MIB', 'DSV4F_ADAPTIVE_ROUTING', 'DSV4F_ADAPTIVE_PRUNING',
+                                 'DSV4F_RAM_FIT', 'DSV4F_IMATRIX', 'DSV4F_FIT_RESERVE_MIB',
                                  'DSV4F_CPU_THREADS', 'DSV4F_VRAM_HEADROOM_MIB', 'DSV4F_VRAM_GUARD_MIB', 'DSV4F_EXPERT_CACHE_MIB',
                                  'DSV4F_WHOLE_EXPERT', 'DSV4F_BATCH_TRANSFERS', 'DSV4F_GPU_JOIN',
                                  'DSV4F_PINNED_COMPUTE', 'DSV4F_PINNED_WEIGHTS', 'DSV4F_EXPERT_GRAPHS', 'DSV4F_FUSED_HC_MIX',
@@ -153,6 +172,8 @@ def main():
                     manifest.unlink()
             except (OSError, ValueError):
                 pass
+        if fit:
+            fit_report.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

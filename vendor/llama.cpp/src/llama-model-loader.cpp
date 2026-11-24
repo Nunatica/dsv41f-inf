@@ -579,14 +579,15 @@ llama_model_loader::llama_model_loader(
 
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         const auto dsv_format=dsv4f_format(fname);
+        const bool fitted=dsv4f_exported_metadata(metadata);
         if(arch_name=="deepseek41") {
-            if(dsv_format==dsv4f_model_format::unknown)
+            if(dsv_format==dsv4f_model_format::unknown && !fitted)
                 throw std::runtime_error("unsupported V4.1 filename: use the exact dsx-2.6bit or UD-Q4_K_XL first filename");
-            if(dsv_format==dsv4f_model_format::ud_q4_k_xl) {
+            if(!fitted && dsv_format==dsv4f_model_format::ud_q4_k_xl) {
                 dsv4f_native_metadata(metadata);
                 LLAMA_LOG_INFO("[dsv4f-format] exact filename selected native UD-Q4_K_XL metadata\n");
             }
-        } else if(dsv_format!=dsv4f_model_format::unknown)throw std::runtime_error("V4.1 filename/architecture mismatch");
+        } else if(dsv_format!=dsv4f_model_format::unknown || fitted)throw std::runtime_error("V4.1 filename/architecture mismatch");
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
@@ -610,8 +611,9 @@ llama_model_loader::llama_model_loader(
         }
         uint16_t n_split = 0;
         get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
-        if(dsv_format==dsv4f_model_format::ud_q4_k_xl && n_split!=9)
+        if(!fitted && dsv_format==dsv4f_model_format::ud_q4_k_xl && n_split!=9)
             throw std::runtime_error("UD-Q4_K_XL requires exactly nine declared shards");
+        if(fitted && n_split>1)throw std::runtime_error("dsv4f exports must be single-file GGUF models");
 
         // Load additional GGML contexts
         if (n_split > 1) {
@@ -1695,7 +1697,9 @@ bool llama_model_loader::load_all_data(
         const bool from_mapping = use_mmap || lazy.has(cur);
 
         const auto slices = expert_slices.find(cur->name);
-        if (slices != expert_slices.end()) {
+        if (resident_fit && slices != expert_slices.end()) {
+            resident_fit->load(cur, weight->tensor, files.at(weight->idx)->file_id(), weight->offs, slices->second, check_tensors);
+        } else if (slices != expert_slices.end()) {
             // Never read a discarded plane, even through a full-tensor staging
             // buffer. The packed tensor has already reduced buffer allocation.
             const auto & keep = slices->second;
@@ -1827,7 +1831,8 @@ bool llama_model_loader::load_all_data(
             }
         }
 
-        size_done += n_size;
+        size_done += resident_fit && slices != expert_slices.end() ?
+            slices->second.size() * weight->tensor->nb[2] : n_size;
     }
     if (compact_read_bytes || compact_skipped_bytes) {
         LLAMA_LOG_INFO("[dsv4f-pruning] resident expert load: read_bytes=%zu skipped_bytes=%zu\n", compact_read_bytes, compact_skipped_bytes);
@@ -1883,6 +1888,10 @@ void llama_model_loader::read_host_tensor(ggml_tensor * tensor) {
     const auto & weight=require_weight(tensor->name);
     const auto & file=files.at(weight.idx);
     const auto slices=expert_slices.find(tensor->name);
+    if(resident_fit && slices!=expert_slices.end()) {
+        resident_fit->load(tensor,weight.tensor,file->file_id(),weight.offs,slices->second,check_tensors);
+        return;
+    }
     if(slices==expert_slices.end()) {
         file->seek(weight.offs,SEEK_SET);
         file->read_raw(tensor->data,ggml_nbytes(tensor));
@@ -1970,7 +1979,9 @@ bool llama_model_loader::load_host_data_pipelined(
                 auto * t = tensors[i];
                 const size_t size = ggml_nbytes(t);
                 read_host_tensor(t);
-                size_done += size;
+                const auto slices=expert_slices.find(t->name);
+                size_done += resident_fit && slices!=expert_slices.end() ?
+                    slices->second.size()*require_weight(t->name).tensor->nb[2] : size;
             }
             return true;
         });
@@ -1982,8 +1993,10 @@ bool llama_model_loader::load_host_data_pipelined(
     size_t compact_read=0,compact_skipped=0;
     for (auto * t=ggml_get_first_tensor(ctx); t; t=ggml_get_next_tensor(ctx,t)) {
         if (expert_slices.count(t->name)) {
-            compact_read+=ggml_nbytes(t);
-            compact_skipped+=ggml_nbytes(require_weight(t->name).tensor)-ggml_nbytes(t);
+            const auto & source=require_weight(t->name);
+            const size_t read=expert_slices.at(t->name).size()*source.tensor->nb[2];
+            compact_read+=read;
+            compact_skipped+=ggml_nbytes(source.tensor)-read;
         }
     }
     if (compact_read || compact_skipped)

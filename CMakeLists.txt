@@ -13,6 +13,8 @@ add_subdirectory(vendor/llama.cpp)
 set(DSV4F_PROJECT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gguf-compat.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/direct-weights.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/resident-fit.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/fit-export.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/routing-table.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41-mtp.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/moe.cpp"
@@ -56,6 +58,9 @@ add_executable(dsv4f-history-dispatch-probe EXCLUDE_FROM_ALL scripts/history_dis
 target_include_directories(dsv4f-history-dispatch-probe PRIVATE vendor/llama.cpp/ggml/src)
 target_link_libraries(dsv4f-history-dispatch-probe PRIVATE ggml ggml-cpu)
 set_target_properties(llama-server PROPERTIES OUTPUT_NAME dsv4f-server)
+add_executable(dsv4f-export-fit scripts/export_fit.cpp)
+target_include_directories(dsv4f-export-fit PRIVATE src)
+target_link_libraries(dsv4f-export-fit PRIVATE llama)
 add_executable(dsv4f-moe-test tests/moe.cpp src/moe.cpp src/mxfp4.cpp)
 target_include_directories(dsv4f-moe-test PRIVATE src vendor/llama.cpp/ggml/src)
 target_link_libraries(dsv4f-moe-test PRIVATE ggml ggml-cpu)
@@ -501,13 +506,18 @@ set_target_properties(dsv4f-preload-pipeline-test PROPERTIES ENABLE_EXPORTS TRUE
 add_test(NAME ram-preload-pipeline COMMAND dsv4f-preload-pipeline-test)
 set_tests_properties(ram-preload-pipeline PROPERTIES TIMEOUT 30 ENVIRONMENT "DSV4F_MTP=0")
 add_executable(dsv4f-load-pipeline-test tests/load-pipeline.cpp)
-target_include_directories(dsv4f-load-pipeline-test PRIVATE vendor/llama.cpp/src vendor/llama.cpp/ggml/src)
+target_include_directories(dsv4f-load-pipeline-test PRIVATE src vendor/llama.cpp/src vendor/llama.cpp/ggml/src)
 target_link_libraries(dsv4f-load-pipeline-test PRIVATE llama)
 add_test(NAME model-load-pipeline COMMAND dsv4f-load-pipeline-test)
 set_tests_properties(model-load-pipeline PROPERTIES TIMEOUT 30 ENVIRONMENT "DSV4F_MTP=0")
 add_executable(dsv4f-routing-table-test tests/routing-table.cpp)
 add_executable(dsv4f-adaptive-pruning-test tests/adaptive-pruning.cpp)
 add_executable(dsv4f-pruning-loader-test tests/pruning-loader.cpp)
+add_executable(dsv4f-resident-fit-test tests/resident-fit.cpp)
+target_include_directories(dsv4f-resident-fit-test PRIVATE src vendor/llama.cpp/src vendor/llama.cpp/ggml/src vendor/llama.cpp/vendor)
+target_link_libraries(dsv4f-resident-fit-test PRIVATE llama ggml ggml-cpu)
+add_test(NAME resident-fit-conversion COMMAND dsv4f-resident-fit-test)
+set_tests_properties(resident-fit-conversion PROPERTIES TIMEOUT 120 ENVIRONMENT "DSV4F_MTP=0")
 target_include_directories(dsv4f-pruning-loader-test PRIVATE src vendor/llama.cpp/src vendor/llama.cpp/ggml/src vendor/llama.cpp/vendor)
 target_link_libraries(dsv4f-pruning-loader-test PRIVATE llama ggml ggml-cpu)
 target_include_directories(dsv4f-adaptive-pruning-test PRIVATE src vendor/llama.cpp/ggml/src vendor/llama.cpp/vendor)
@@ -541,6 +551,9 @@ set_tests_properties(direct-ssd-ram-cache PROPERTIES TIMEOUT 60 ENVIRONMENT "DSV
 if(Python3_Interpreter_FOUND)
     add_test(NAME process-ram-budget COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s "${CMAKE_SOURCE_DIR}/tests" -p test_memory_budget.py)
     add_test(NAME load-pipeline-launcher COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s "${CMAKE_SOURCE_DIR}/tests" -p test_load_pipeline.py)
+    add_test(NAME resident-fit-launcher COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s "${CMAKE_SOURCE_DIR}/tests" -p test_resident_fit.py)
+    add_test(NAME export-fit-launcher COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s "${CMAKE_SOURCE_DIR}/tests" -p test_export_fit.py)
+    set_tests_properties(resident-fit-launcher PROPERTIES TIMEOUT 30)
     set_tests_properties(load-pipeline-launcher PROPERTIES TIMEOUT 30)
     add_test(NAME adaptive-pruning-launcher COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s "${CMAKE_SOURCE_DIR}/tests" -p test_adaptive_pruning.py)
     set_tests_properties(adaptive-pruning-launcher PROPERTIES TIMEOUT 30)
@@ -570,6 +583,13 @@ if(DSV4F_TEST_PYTHON)
     # The MTP fixture sets routed scaling to zero. Exercise workspace/cache
     # transitions with real routed contributions in a separate target fixture.
     set(tiered_fixture_base "${CMAKE_BINARY_DIR}/v41-tiered-fixture/DeepSeek-V4.1-Flash-1017-dsx-2.6bit")
+    set(fit_fixture "${CMAKE_BINARY_DIR}/v41-fit-fixture/DeepSeek-V4.1-Flash-1017-dsx-2.6bit.gguf")
+    add_test(NAME resident-fit-fixture COMMAND "${DSV4F_TEST_PYTHON}" "${CMAKE_SOURCE_DIR}/scripts/make_v41_fixture.py" "${fit_fixture}" --native-experts)
+    set_tests_properties(resident-fit-fixture PROPERTIES FIXTURES_SETUP resident_fit_fixture TIMEOUT 60)
+    add_test(NAME resident-fit-inference-cpu COMMAND dsv4f-resident-fit-test "${fit_fixture}")
+    add_test(NAME resident-fit-inference-gpu COMMAND dsv4f-resident-fit-test "${fit_fixture}" --gpu)
+    set_tests_properties(resident-fit-inference-cpu resident-fit-inference-gpu PROPERTIES
+        FIXTURES_REQUIRED resident_fit_fixture TIMEOUT 120 SKIP_RETURN_CODE 77 ENVIRONMENT "DSV4F_MTP=0;DSV4F_LOAD_PIPELINE_MIB=1;DSV4F_STATIC_EXPERT_MAPS=1;GGML_CUDA_MOE_CACHE=0;DSV4F_EXPERT_CACHE_MIB=16;DSV4F_GPU_SERVICE=1")
     set(tiered_fixture "${tiered_fixture_base}.gguf")
     add_test(NAME tiered-prefill-fixture COMMAND "${DSV4F_TEST_PYTHON}" "${CMAKE_SOURCE_DIR}/scripts/make_v41_fixture.py" "${tiered_fixture}")
     set_tests_properties(tiered-prefill-fixture PROPERTIES FIXTURES_SETUP tiered_prefill_fixture TIMEOUT 60)

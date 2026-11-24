@@ -45,6 +45,15 @@ class LoaderTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'exactly'):
                 loader.model_format(name)
 
+    def test_exported_format_requires_versioned_metadata(self):
+        metadata = {'dsv4f.export.version': 1, 'dsv4f.export.engram_external': True}
+        self.assertEqual(loader.model_format('/any/path/fit model.gguf', metadata), 'fitted-gguf')
+        for version in (0, 2, True, '1'):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                loader.model_format('fit.gguf', {**metadata, 'dsv4f.export.version': version})
+        with self.assertRaises(ValueError):
+            loader.model_format('fit.gguf', {'dsv4f.export.version': 1})
+
     def test_native_missing_engram_shard_only(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'DSV4F_ENGRAM_DIR': folder}):
             paths = [Path(folder)/loader.UD_FILENAME.replace('00001', f'{i:05d}') for i in range(1, 10)]

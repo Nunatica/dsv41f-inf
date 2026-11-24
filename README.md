@@ -125,6 +125,68 @@ Target model is too large to load entirely into RAM on many systems. The high-qu
 
 See [Adaptive expert pruning](./ADAPTIVE_EXPERT_PRUNING.md) for setup, routing and loading behavior, memory savings, and history-based setting recommendations.
 
+### Dynamic quantization with imatrix.
+
+Get imatrix from [here](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/imatrix_unsloth.gguf_file) to build your model.
+
+```bash
+./run-server-fit.sh --dry-run # Inspect the exported model and resident launch command
+./run-server-fit.sh           # Load DeepSeek-V4.1-Flash-1017-Pruned.gguf into resident memory
+```
+
+The server fit launcher defaults to the exported
+`models/DeepSeek-V4.1-Flash-1017-Pruned.gguf` (`MODEL` can override the path).
+It disables additional pruning, requantization and adaptive routing. Neither an
+imatrix nor routing history is required to serve the exported model.
+`DSV4F_RAM_BUDGET_MIB=0` is forced to select the resident loader, which reads all
+retained experts at startup instead of using an evictable RAM/SSD cache. Zero
+selects residency rather than imposing a process RAM ceiling. The regular
+launcher's available-memory check and swap protection remain active.
+Engram tables stay external; MTP and pinned host weights default to off.
+For this Q3_K/Q2_0 export, the launcher distributes the 14 GiB aggregate VRAM
+expert-cache ceiling as 12 GiB Q3_K and 2 GiB Q2_0, with no PTQ1_0 share.
+Changing `DSV4F_EXPERT_CACHE_MIB` scales these defaults in a 6:1 ratio;
+explicit per-format overrides are preserved. Actual allocation remains bounded
+by free VRAM, workspace needs, and the headroom/guard settings. The regular
+launcher's DSX-oriented 8:1:5 default would strand its PTQ1_0 share on this model.
+
+To create the exported model from the original Q4 weights:
+
+```bash
+./export-model-fit.sh --dry-run /path/to/export/fit-model.gguf
+./export-model-fit.sh /path/to/export/fit-model.gguf
+# --output /path/to/export/fit-model.gguf is also accepted.
+MODEL=/path/to/export/fit-model.gguf DSV4F_RAM_PRELOAD=1 ./run-server.sh
+```
+
+`export-model-fit.sh` applies 20% adaptive pruning using the original model's
+nonzero routing history. It uses
+`models/DeepSeek-V4.1-Flash-1017-unsloth-imatrix.gguf` by default and fits retained
+experts to a 180 GiB target, reserving 8 GiB for runtime allocations. Q3_K is
+preferred, with importance-weighted Q2_0 for some layers when necessary;
+gate/up/down use the same format within each layer. If the pruned MXFP4 weights
+already fit, they are preserved. Requantization introduces additional quality loss.
+Override `MODEL`, `DSV4F_IMATRIX`,
+`DSV4F_RAM_BUDGET_MIB` or `DSV4F_FIT_RESERVE_MIB` through the environment when
+needed. Relative output paths are resolved against the caller's working
+directory. Parent directories are created for an actual export; `--dry-run`
+only prints the exact file size, expert bpw and largest tensor allocation.
+
+The exporter converts and writes one expert tensor at a time, copies the other
+text weights, and bounds dirty output file-cache memory. It needs room on disk
+for the resulting GGUF (about 170.6 GiB with the current default plan). Existing
+files are never replaced; the completed file is published atomically. Conversion
+errors remove the temporary output. Conversion is repeated only when exporting,
+so subsequent loads need neither the imatrix nor the original routing history.
+
+The exported GGUF is intended for this engine. It embeds the original-to-packed
+expert mappings, allowing the loader to reconstruct the pruning mask and preserve
+the original router biases. Exported files may use any `.gguf` filename and
+already contain normalized engine metadata. Keep `DSV4F_RAM_FIT=0` and
+`DSV4F_ADAPTIVE_PRUNING=0` when loading them (the regular launcher's defaults).
+Engram tables are excluded from the export and still require the original FP8
+`.safetensors` via `DSV4F_ENGRAM_DIR`, which defaults to the project's `models/`.
+
 ## Build and run
 
 After installing the dependencies and placing the model files:

@@ -8,6 +8,7 @@
 #include "llama-mmap.h"
 
 #include "ggml-cpp.h"
+#include "resident-fit.h"
 
 #include <cstddef>
 #include <cstring>
@@ -126,6 +127,7 @@ struct llama_model_loader {
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
     // Packed expert tensors retain only these original file-plane IDs.
     std::map<std::string, std::vector<int32_t>> expert_slices;
+    std::unique_ptr<dsv4f_resident_fit> resident_fit;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 

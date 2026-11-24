@@ -9,6 +9,7 @@
 #include "moe.h"
 #include "routing-table.h"
 #include "direct-weights.h"
+#include "gguf-compat.h"
 #include "nlohmann/json.hpp"
 #include <algorithm>
 #include <cmath>
@@ -80,6 +81,10 @@ ggml_tensor * llama_model_deepseek41::routing_bias(int l) const {
     return pruning_bias.empty()?W(l,"exp_probs_b.bias"):pruning_bias.at(l);
 }
 void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
+    const bool fitted=dsv4f_exported_metadata(ml.metadata);
+    if(fitted && (dsv4f_resident_fit_enabled() || (std::getenv("DSV4F_ADAPTIVE_PRUNING") &&
+        std::strcmp(std::getenv("DSV4F_ADAPTIVE_PRUNING"),"0"))))
+        throw std::runtime_error("exported model is already pruned/quantized; set DSV4F_RAM_FIT=0 and DSV4F_ADAPTIVE_PRUNING=0");
     const LLM_TN tn(arch);
     for(auto & entry:ml.weights_map) {
         const std::string & name=entry.first;auto * t=entry.second.tensor;int il=-1;std::sscanf(name.c_str(),"blk.%d.",&il);
@@ -101,7 +106,31 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         const std::string b="blk."+std::to_string(l)+".";
         std::vector<int32_t> map(hparams.n_expert);
         const auto * mw=ml.get_weight((b+"ffn_exps_gu_type").c_str());
-        if(!mw){auto * g=W(l,"ffn_gate_exps.weight");tiers[l].push_back({(int)g->type,g,W(l,"ffn_up_exps.weight"),W(l,"ffn_down_exps.weight"),{}});auto & v=tiers[l].back().local;for(uint32_t i=0;i<hparams.n_expert;++i)v.push_back(i);continue;}
+        if(!mw) {
+            auto * g=W(l,"ffn_gate_exps.weight"),*u=W(l,"ffn_up_exps.weight"),*d=W(l,"ffn_down_exps.weight");
+            tiers[l].push_back({(int)g->type,g,u,d,{}});auto & v=tiers[l].back().local;
+            if(fitted) {
+                const std::string key="dsv4f.export.layer."+std::to_string(l)+".expert_ids";
+                const int id=gguf_find_key(ml.metadata,key.c_str());
+                if(id<0 || gguf_get_kv_type(ml.metadata,id)!=GGUF_TYPE_ARRAY ||
+                   gguf_get_arr_type(ml.metadata,id)!=GGUF_TYPE_INT32 || gguf_get_arr_n(ml.metadata,id)!=size_t(g->ne[2]) ||
+                   g->ne[2]<hparams.n_expert_used(l) || g->ne[2]>hparams.n_expert ||
+                   u->ne[2]!=g->ne[2] || d->ne[2]!=g->ne[2] || u->type!=g->type || d->type!=g->type)
+                    throw std::runtime_error("invalid exported expert mapping/shape: "+key);
+                const auto * ids=static_cast<const int32_t *>(gguf_get_arr_data(ml.metadata,id));
+                v.assign(hparams.n_expert,-1);int32_t previous=-1;
+                for(int32_t packed=0;packed<g->ne[2];++packed) {
+                    if(ids[packed]<=previous || ids[packed]>=int32_t(hparams.n_expert))
+                        throw std::runtime_error("invalid exported original expert IDs");
+                    v[ids[packed]]=packed;previous=ids[packed];
+                }
+                const auto * bias=ml.get_weight((b+"exp_probs_b.bias").c_str());
+                if(!bias || bias->tensor->type!=GGML_TYPE_F32 || ggml_nelements(bias->tensor)!=hparams.n_expert)
+                    throw std::runtime_error("exported model requires F32 original router bias");
+            } else for(uint32_t i=0;i<hparams.n_expert;++i)v.push_back(i);
+            continue;
+        }
+        if(fitted)throw std::runtime_error("exported models require one packed expert tensor per projection and layer");
         ml.files.at(mw->idx)->seek(mw->offs,SEEK_SET);ml.files.at(mw->idx)->read_raw(map.data(),map.size()*4);
         auto * dw=ml.get_weight((b+"ffn_exps_down_type").c_str());std::vector<int32_t> dm(map.size());
         if(!dw)throw std::runtime_error("missing V4.1 down type map");ml.files.at(dw->idx)->seek(dw->offs,SEEK_SET);ml.files.at(dw->idx)->read_raw(dm.data(),dm.size()*4);
@@ -119,7 +148,14 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         for(const auto & e:tiers[l])layer.groups.push_back({e.gate->name,e.local,e.gate->nb[2]+e.up->nb[2]+e.down->nb[2]});
         pruning_layers.push_back(std::move(layer));
     }
-    const auto pruning_masks=dsv4f_pruning_masks(pruning_layers);
+    auto pruning_masks=dsv4f_pruning_masks(pruning_layers);
+    if(fitted) {
+        // Recreate the saved selection mask without history or modifying the
+        // original finite router bias tensor stored in GGUF.
+        pruning_masks.assign(tiers.size(),std::vector<float>(hparams.n_expert,0.f));
+        for(size_t l=0;l<tiers.size();++l)for(size_t id=0;id<tiers[l][0].local.size();++id)
+            if(tiers[l][0].local[id]<0)pruning_masks[l][id]=-INFINITY;
+    }
     for(uint32_t l=0;l<pruning_masks.size();++l) {
         const auto & mask=pruning_masks[l];
         if(compact_experts) {
@@ -158,6 +194,26 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
     if(original_expert_bytes)std::fprintf(stderr,"[dsv4f-pruning] %s weights: original_bytes=%zu active_bytes=%zu skipped_bytes=%zu (excluded planes not allocated or read)\n",
         dsv4f_direct_weights_enabled()?"tiered":"resident",
         original_expert_bytes,active_expert_bytes,original_expert_bytes-active_expert_bytes);
+    if(dsv4f_resident_fit_enabled()) {
+        if(ml.use_mmap || !ml.use_direct_io || !compact_experts || pruning_masks.size()!=tiers.size())
+            throw std::runtime_error("RAM fit requires --load-mode dio and adaptive pruning");
+        for(const auto & file:ml.files)if(!file->has_direct_io())
+            throw std::runtime_error("RAM fit requires O_DIRECT for every model shard");
+        std::vector<dsv4f_fit_group> groups;
+        std::set<ggml_tensor *> expert_tensors;
+        for(size_t l=0;l<tiers.size();++l) {
+            if(tiers[l].size()!=1 || tiers[l][0].type!=GGML_TYPE_MXFP4)
+                throw std::runtime_error("RAM fit supports the native MXFP4 Q4 model only");
+            auto & e=tiers[l][0];
+            groups.push_back({int(l),{e.gate,e.up,e.down}});
+            for(auto * t:{e.gate,e.up,e.down})expert_tensors.insert(t);
+        }
+        uint64_t other=0;
+        for(auto & entry:ml.ctx_map)for(auto * t=ggml_get_first_tensor(entry.second.get());t;t=ggml_get_next_tensor(entry.second.get(),t))
+            if(!expert_tensors.count(t))other+=ggml_nbytes(t);
+        ml.resident_fit=std::make_unique<dsv4f_resident_fit>(groups,other);
+        for(auto & layer:tiers)layer[0].type=layer[0].gate->type;
+    }
     const char * static_maps=std::getenv("DSV4F_STATIC_EXPERT_MAPS");
     if(static_maps && std::strcmp(static_maps,"0") && std::strcmp(static_maps,"1"))throw std::runtime_error("DSV4F_STATIC_EXPERT_MAPS must be 0 or 1");
     if(static_maps && !std::strcmp(static_maps,"1")) {

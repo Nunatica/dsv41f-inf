@@ -12,7 +12,12 @@ DSX_FILENAME = 'DeepSeek-V4.1-Flash-1017-dsx-2.6bit.gguf'
 UD_FILENAME = 'DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00001-of-00009.gguf'
 
 
-def model_format(path):
+def model_format(path, meta=None):
+    if meta is not None and 'dsv4f.export.version' in meta:
+        if (type(meta['dsv4f.export.version']) is not int or meta['dsv4f.export.version'] != 1 or
+                meta.get('dsv4f.export.engram_external') is not True):
+            raise ValueError('Unsupported or invalid dsv4f exported model metadata')
+        return 'fitted-gguf'
     name = Path(path).name
     if name == DSX_FILENAME:
         return 'dsx-2.6bit'
@@ -22,15 +27,24 @@ def model_format(path):
 
 
 def original_engram(meta, directory):
-    layers = meta['deepseek41.ple.layers']
-    per = (meta['deepseek41.ple.ngram_size']-1)*meta['deepseek41.ple.heads_per_ngram']
-    sizes = meta['deepseek41.ple.head_vocab_sizes']
-    width = meta['deepseek41.embedding_length_per_layer_input']
-    if per <= 0 or len(sizes) != len(layers)*per or width <= 0 or width % 32:
+    if 'deepseek41.ple.layers' in meta:
+        layers = meta['deepseek41.ple.layers']
+        per = (meta['deepseek41.ple.ngram_size']-1)*meta['deepseek41.ple.heads_per_ngram']
+        sizes = meta['deepseek41.ple.head_vocab_sizes']
+        width = meta['deepseek41.embedding_length_per_layer_input']
+        if per <= 0 or len(sizes) != len(layers)*per:
+            raise ValueError('Invalid native Engram geometry')
+        row_counts = [sum(sizes[slot*per:(slot+1)*per]) for slot in range(len(layers))]
+    else:
+        layers = meta['deepseek41.engram.layer_ids']
+        row_counts = meta['deepseek41.engram.rows']
+        config = json.loads(meta['deepseek41.config'])
+        width = config.get('text_config', config)['engram_head_dim']
+    if width <= 0 or width % 32 or len(row_counts) != len(layers) or any(n <= 0 for n in row_counts):
         raise ValueError('Invalid native Engram geometry')
     required = {}
     for slot, layer in enumerate(layers):
-        rows = sum(sizes[slot*per:(slot+1)*per])
+        rows = row_counts[slot]
         for suffix, dtype, columns in [('weight', 'F8_E4M3', width), ('scale', 'F8_E8M0', width//32)]:
             required[f'layers.{layer}.engram.embed.{suffix}'] = (dtype, [rows, columns])
     found = {}
@@ -92,7 +106,7 @@ def header(path):
         meta = {}
         for _ in range(nk):
             k = string()
-            v = value(read('I'), k.startswith(('general.', 'deepseek4.', 'deepseek41.', 'split.')))
+            v = value(read('I'), k.startswith(('general.', 'deepseek4.', 'deepseek41.', 'split.', 'dsv4f.')))
             if v is not None:
                 meta[k] = v
         tensors = []
@@ -113,11 +127,13 @@ def inspect(path):
     arch = meta.get('general.architecture')
     if arch not in ('deepseek4', 'deepseek41'):
         raise ValueError('This engine requires a deepseek4 or deepseek41 GGUF model')
-    variant = model_format(requested) if arch == 'deepseek41' else None
+    variant = model_format(requested, meta) if arch == 'deepseek41' else None
     native = variant == 'ud-q4-k-xl'
     if native and meta.get('split.count') != 9:
         raise ValueError('UD-Q4_K_XL requires exactly nine declared shards')
     count = meta.get('split.count', 1)
+    if variant == 'fitted-gguf' and count != 1:
+        raise ValueError('dsv4f exports must be single-file GGUF models')
     if count > 1:
         m = re.fullmatch(r'(.*)-\d{5}-of-\d{5}\.gguf', str(path))
         if not m:
@@ -129,7 +145,7 @@ def inspect(path):
         paths = [path]
     total = expert = tensor_count = 0
     available, skipped = [], []
-    external = original_engram(meta, os.environ.get('DSV4F_ENGRAM_DIR', requested.parent)) if native else None
+    external = original_engram(meta, os.environ.get('DSV4F_ENGRAM_DIR', requested.parent)) if native or variant == 'fitted-gguf' else None
     for i, shard in enumerate(paths):
         if native and i == 7 and not shard.exists():
             skipped.append(str(shard))

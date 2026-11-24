@@ -85,7 +85,7 @@ dsv4f_engram::dsv4f_engram(const llama_model_deepseek41 & m,const std::string & 
                 if(t.at("dtype")!=(k?"F8_E8M0":"F8_E4M3") || shape!=std::vector<int64_t>{m.engram_rows[s],width} || off.size()!=2 || off[1]<off[0] || off[1]-off[0]!=(uint64_t)m.engram_rows[s]*width || off[1]>size-8-bytes)throw std::runtime_error("Engram tensor dtype/shape/extent mismatch: "+key);
                 auto & tab=tables[s];int & fd=k?tab.fds:tab.fdw;uint64_t & at=k?tab.os:tab.ow;
                 if(fd>=0)throw std::runtime_error("duplicate Engram tensor: "+key);
-                fd=open(entry.path().c_str(),O_RDONLY|O_CLOEXEC|(dsv4f_direct_weights_enabled()?O_DIRECT:0));if(fd<0)throw std::runtime_error("cannot open Engram shard");at=8+bytes+off[0];
+                fd=open(entry.path().c_str(),O_RDONLY|O_CLOEXEC|(dsv4f_ram_budget()?O_DIRECT:0));if(fd<0)throw std::runtime_error("cannot open Engram shard");at=8+bytes+off[0];
             }
         }
         for(auto & t:tables)if(t.fdw<0 || t.fds<0)throw std::runtime_error("missing original FP8 Engram tables");
@@ -139,8 +139,8 @@ void dsv4f_engram::read(int slot,const std::vector<int32_t> & history,int nt,std
         out.resize(elements);
     }
     std::vector<uint8_t>w(D),sc(D/32);
-    const bool batch_direct=opts.batch_io && nt==1 && dsv4f_direct_weights_enabled();
-    const bool prefill_direct=opts.prefill_io && opts.batch_io && nt>1 && dsv4f_direct_weights_enabled();
+    const bool batch_direct=opts.batch_io && nt==1 && dsv4f_ram_budget();
+    const bool prefill_direct=opts.prefill_io && opts.batch_io && nt>1 && dsv4f_ram_budget();
     struct batch_row {uint64_t row;size_t index;};std::vector<batch_row> batch_rows;
     if(batch_direct || prefill_direct)batch_rows.reserve(std::max(C,64));
     // Per-call dedup is bounded to 32768 rows / at most 1 MiB metadata,
