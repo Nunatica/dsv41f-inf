@@ -142,13 +142,8 @@ imatrix nor routing history is required to serve the exported model.
 retained experts at startup instead of using an evictable RAM/SSD cache. Zero
 selects residency rather than imposing a process RAM ceiling. The regular
 launcher's available-memory check and swap protection remain active.
-Engram tables stay external; MTP and pinned host weights default to off.
-For this Q3_K/Q2_0 export, the launcher distributes the 14 GiB aggregate VRAM
-expert-cache ceiling as 12 GiB Q3_K and 2 GiB Q2_0, with no PTQ1_0 share.
-Changing `DSV4F_EXPERT_CACHE_MIB` scales these defaults in a 6:1 ratio;
-explicit per-format overrides are preserved. Actual allocation remains bounded
-by free VRAM, workspace needs, and the headroom/guard settings. The regular
-launcher's DSX-oriented 8:1:5 default would strand its PTQ1_0 share on this model.
+Engram tables stay external; MTP defaults to off and pinned host weights default
+to on.
 
 To create the exported model from the original Q4 weights:
 

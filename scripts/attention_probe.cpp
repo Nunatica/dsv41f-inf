@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <vector>
 
 // Isolated D512 attention timing, including its ordinary scratch/combine work.
@@ -58,6 +59,11 @@ int main(int argc,char ** argv) {
         if(i>=0)ms.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     }
     std::vector<float> result(ggml_nelements(out));ggml_backend_tensor_get(out,result.data(),0,ggml_nbytes(out));
+    if(argc>6) {
+        std::ofstream file(argv[6],std::ios::binary);
+        file.write(reinterpret_cast<const char *>(result.data()),result.size()*sizeof(float));
+        if(!file.good())return 5;
+    }
     bool ok=true;double norm=0;for(float v:result){ok &= std::isfinite(v);norm+=double(v)*v;}
     std::sort(ms.begin(),ms.end());
     std::printf("attention q=%d kv=%d pattern=%s type=%s repeats=%d median_ms=%.6f p95_ms=%.6f norm2=%.9g %s\n",

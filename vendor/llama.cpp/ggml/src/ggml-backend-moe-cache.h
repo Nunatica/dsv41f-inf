@@ -131,6 +131,8 @@ struct ggml_dsv4f_engram_transfer {
     void * userdata;
     const void * data;
     ggml_backend_dev_t device;
+    size_t bytes;
+    int row_dim; // Nonzero: CPU lookup table followed by packed FP8 rows.
 };
 GGML_BACKEND_API struct ggml_dsv4f_expert_api ggml_dsv4f_experts;
 

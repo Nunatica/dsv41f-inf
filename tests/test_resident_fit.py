@@ -36,7 +36,7 @@ class ResidentFitLauncherTest(unittest.TestCase):
         values = json.loads(result.stdout)
         expected = {'DSV4F_RAM_FIT': '0', 'DSV4F_ADAPTIVE_PRUNING': '0', 'DSV4F_ADAPTIVE_ROUTING': '0',
                     'DSV4F_RAM_BUDGET_MIB': '0', 'MODEL': str(self.model),
-                    'DSV4F_RAM_PRELOAD': '0', 'DSV4F_PINNED_WEIGHTS': '0', 'DSV4F_MTP': '0',
+                    'DSV4F_RAM_PRELOAD': '0', 'DSV4F_PINNED_WEIGHTS': '1', 'DSV4F_MTP': '0',
                     'DSV4F_EXPERT_CACHE_MIB': '14336', 'DSV4F_V41_CACHE_Q3_MIB': '12288',
                     'DSV4F_V41_CACHE_Q2_MIB': '2048', 'DSV4F_V41_CACHE_PTQ_MIB': '0'}
         self.assertEqual({k: values['env'][k] for k in expected}, expected)

@@ -49,6 +49,13 @@ export DSV4F_ENGRAM_CACHE_MIB=${DSV4F_ENGRAM_CACHE_MIB:-32}
 export DSV4F_ENGRAM_DEDUP=${DSV4F_ENGRAM_DEDUP:-0}
 export DSV4F_ENGRAM_BATCH_IO=${DSV4F_ENGRAM_BATCH_IO:-1}
 export DSV4F_ENGRAM_PREFILL_IO=${DSV4F_ENGRAM_PREFILL_IO:-1}
+# Reuse FP32 output buffers by default; keep transfer experiments opt-in.
+export DSV4F_ENGRAM_DIRECT_OUTPUT=${DSV4F_ENGRAM_DIRECT_OUTPUT:-1}
+export DSV4F_ENGRAM_BUFFERED_IO=${DSV4F_ENGRAM_BUFFERED_IO:-0}
+export DSV4F_ENGRAM_GPU_FP8=${DSV4F_ENGRAM_GPU_FP8:-0}
+for name in DSV4F_ENGRAM_DIRECT_OUTPUT DSV4F_ENGRAM_BUFFERED_IO DSV4F_ENGRAM_GPU_FP8; do
+    case "${!name}" in 0|1) ;; *) echo "$name must be 0 or 1." >&2; exit 1;; esac
+done
 case "$DSV4F_ENGRAM_PREFILL_IO" in 0|1) ;; *) echo 'DSV4F_ENGRAM_PREFILL_IO must be 0 or 1.' >&2; exit 1;; esac
 case "$DSV4F_ENGRAM_DECODE" in baseline|lut) ;; *) echo 'DSV4F_ENGRAM_DECODE must be baseline or lut.' >&2; exit 1;; esac
 case "$DSV4F_ENGRAM_DEDUP" in 0|1) ;; *) echo 'DSV4F_ENGRAM_DEDUP must be 0 or 1.' >&2; exit 1;; esac
@@ -70,6 +77,9 @@ export GGML_HIP_PREFILL_FA=${GGML_HIP_PREFILL_FA:-2}
 case "$GGML_HIP_PREFILL_FA" in 0|1|2) ;; *) echo 'GGML_HIP_PREFILL_FA must be 0, 1 or 2.' >&2; exit 1;; esac
 export GGML_HIP_PREFILL_FA_SPILL=${GGML_HIP_PREFILL_FA_SPILL:-1}
 case "$GGML_HIP_PREFILL_FA_SPILL" in 0|1) ;; *) echo 'GGML_HIP_PREFILL_FA_SPILL must be 0 or 1.' >&2; exit 1;; esac
+# Share sparse-mask worklists across RDNA3 WMMA head tiles by default.
+export GGML_HIP_PREFILL_WMMA_OPT=${GGML_HIP_PREFILL_WMMA_OPT:-1}
+case "$GGML_HIP_PREFILL_WMMA_OPT" in 0|1) ;; *) echo 'GGML_HIP_PREFILL_WMMA_OPT must be 0 or 1.' >&2; exit 1;; esac
 export GGML_HIP_INDEXER_WMMA=${GGML_HIP_INDEXER_WMMA:-1}
 case "$GGML_HIP_INDEXER_WMMA" in 0|1) ;; *) echo 'GGML_HIP_INDEXER_WMMA must be 0 or 1.' >&2; exit 1;; esac
 export GGML_HIP_Q2_MMQ_TUNE=${GGML_HIP_Q2_MMQ_TUNE:-1}

@@ -1,10 +1,12 @@
 #include "engram.h"
+#include "direct-weights.h"
 #include <algorithm>
 #include <cfenv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <mutex>
@@ -13,6 +15,17 @@
 #ifdef __SSE__
 #include <xmmintrin.h>
 #endif
+
+dsv4f_engram_buffer::dsv4f_engram_buffer(ggml_backend_buffer_type_t type,size_t bytes) {
+    dsv4f_ram_reservation reservation(bytes);
+    if(!reservation)throw std::runtime_error("RAM budget has no room for reusable Engram rows");
+    buffer=ggml_backend_buft_alloc_buffer(type,bytes);
+    if(!buffer)throw std::runtime_error("Engram reusable host allocation failed");
+    const char * profile=std::getenv("DSV4F_ENGRAM_ASYNC_PROFILE");
+    if(profile && !std::strcmp(profile,"1"))std::fprintf(stderr,"[dsv4f-engram-buffer] allocated_bytes=%zu\n",bytes);
+}
+dsv4f_engram_buffer::~dsv4f_engram_buffer(){if(buffer)ggml_backend_buffer_free(buffer);}
+float * dsv4f_engram_buffer::data() const {return static_cast<float *>(ggml_backend_buffer_get_base(buffer));}
 
 namespace {
 double now_us(){return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();}
@@ -30,7 +43,8 @@ struct dsv4f_engram_prefetch::job {
     std::fenv_t environment{};
     std::vector<int32_t> history;
     std::atomic<bool> cancel{false};
-    struct table {bool ready=false;std::vector<float> rows;std::exception_ptr error;};
+    struct table {bool ready=false;std::vector<float> rows;std::vector<uint8_t> packed;std::shared_ptr<dsv4f_engram_buffer> pinned;std::exception_ptr error;};
+    bool packed=false;
     std::vector<table> tables;
     std::mutex mutex;
     std::condition_variable cv;
@@ -45,6 +59,28 @@ struct dsv4f_engram_prefetch::state {
     const bool profile=[] {const char * v=std::getenv("DSV4F_ENGRAM_ASYNC_PROFILE");return v && std::atoi(v)==1;}();
     std::mutex mutex;
     std::condition_variable cv;
+    struct bank {int nt;std::vector<std::shared_ptr<dsv4f_engram_buffer>> slots;};
+    std::deque<bank> banks;
+    ggml_backend_buffer_type_t buffer_type=nullptr;
+    int width=0;
+    const bool direct=[] {const char * v=std::getenv("DSV4F_ENGRAM_DIRECT_OUTPUT");if(v && std::strcmp(v,"0") && std::strcmp(v,"1"))throw std::runtime_error("DSV4F_ENGRAM_DIRECT_OUTPUT must be 0 or 1");return !v || !std::strcmp(v,"1");}();
+    std::shared_ptr<dsv4f_engram_buffer> get_buffer(int nt,int slot) {
+        auto it=std::find_if(banks.begin(),banks.end(),[&](const bank & b){return b.nt==nt;});
+        if(it==banks.end()) {
+            if(banks.size()==2)banks.pop_front();
+            banks.push_back({nt,std::vector<std::shared_ptr<dsv4f_engram_buffer>>(tables)});it=std::prev(banks.end());
+        }
+        // Keep at most two sizes pinned across graph rebuilds. Touch the
+        // current size before admitting lookahead, so an old tail is evicted.
+        if(std::next(it)!=banks.end()){auto bank=std::move(*it);banks.erase(it);banks.push_back(std::move(bank));it=std::prev(banks.end());}
+        auto p=it->slots.at(slot);
+        if(!p){p=std::make_shared<dsv4f_engram_buffer>(buffer_type,size_t(nt)*width*sizeof(float));it->slots[slot]=p;}
+        return p;
+    }
+    void prepare(const std::shared_ptr<job> & j,bool pin) {
+        j->packed=reader.packed(j->nt);
+        if(pin && direct && buffer_type && !j->packed)for(int slot=0;slot<tables;++slot)j->tables[slot].pinned=get_buffer(j->nt,slot);
+    }
     bool stopping=false;
     std::vector<int32_t> tokens;
     int seq=0,batch=0;
@@ -74,12 +110,17 @@ struct dsv4f_engram_prefetch::state {
             auto j=queue.front();queue.pop_front();active=j;lock.unlock();
             std::fesetenv(&j->environment);
             for(int s=0;s<tables;++s){
-                std::vector<float> rows;std::exception_ptr error;
+                std::vector<float> rows;std::vector<uint8_t> packed;std::exception_ptr error;
                 const double started=profile?now_us():0;
-                try{if(j->cancel)throw std::runtime_error("Engram prefetch cancelled");reader.read(s,j->history,j->nt,rows,nullptr,&j->cancel);}
+                try{
+                    if(j->cancel)throw std::runtime_error("Engram prefetch cancelled");
+                    if(j->packed)reader.read_packed(s,j->history,j->nt,packed,&j->cancel);
+                    else if(j->tables[s].pinned)reader.read_into(s,j->history,j->nt,j->tables[s].pinned->data(),size_t(j->nt)*width,&j->cancel);
+                    else reader.read(s,j->history,j->nt,rows,nullptr,&j->cancel);
+                }
                 catch(...){error=std::current_exception();}
                 const double read_us=profile?now_us()-started:0;
-                {std::lock_guard<std::mutex> guard(j->mutex);auto & t=j->tables[s];t.rows=std::move(rows);t.error=error;t.ready=true;j->cv.notify_all();}
+                {std::lock_guard<std::mutex> guard(j->mutex);auto & t=j->tables[s];t.rows=std::move(rows);t.packed=std::move(packed);t.error=error;t.ready=true;j->cv.notify_all();}
                 if(profile)std::fprintf(stderr,"[dsv4f-engram-prefetch-read] pos=%d tokens=%d slot=%d read_us=%.3f cancelled=%d\n",j->pos,j->nt,s,read_us,int(j->cancel.load()));
             }
             lock.lock();active.reset();cv.notify_all();
@@ -106,7 +147,7 @@ std::shared_ptr<dsv4f_engram_prefetch::job> dsv4f_engram_prefetch::begin(const s
     if(hit){current=std::move(s.future);}
     else{
         s.cancel_locked();
-        current=std::make_shared<job>(history,nt,pos,seq,s.tables);s.queue.push_back(current);
+        current=std::make_shared<job>(history,nt,pos,seq,s.tables);s.prepare(current,true);s.queue.push_back(current);
     }
     // Verify the hint's preceding n-gram too; cached/edited prefixes must never
     // seed future history. Actual KV-derived history is authoritative.
@@ -120,7 +161,10 @@ std::shared_ptr<dsv4f_engram_prefetch::job> dsv4f_engram_prefetch::begin(const s
     if(take>4){
         std::vector<int32_t> h(size_t(take)*s.ngram);
         for(int t=0;t<take;++t)for(int n=0;n<s.ngram;++n){const int p=next+t-n;h[size_t(t)*s.ngram+n]=p<0?-1:s.tokens[p];}
-        s.future=std::make_shared<job>(std::move(h),take,next,seq,s.tables);s.queue.push_back(s.future);
+        s.future=std::make_shared<job>(std::move(h),take,next,seq,s.tables);
+        // Equal-sized batches can reuse a graph's pinned buffer while the
+        // current GPU still consumes it. Keep a separate vector in that case.
+        s.prepare(s.future,take!=nt);s.queue.push_back(s.future);
     }
     if(s.profile)std::fprintf(stderr,"[dsv4f-engram-prefetch] pos=%d tokens=%d hit=%d next_tokens=%d\n",pos,nt,int(hit),take>4?take:0);
     s.cv.notify_all();return current;
@@ -129,5 +173,32 @@ void dsv4f_engram_prefetch::take(const std::shared_ptr<job> & j,int slot,std::ve
     auto & t=j->tables.at(slot);std::unique_lock<std::mutex> lock(j->mutex);
     j->cv.wait(lock,[&]{return t.ready;});
     if(t.error)std::rethrow_exception(t.error);
-    rows=std::move(t.rows);
+    if(t.pinned){const size_t count=ggml_backend_buffer_get_size(t.pinned->buffer)/sizeof(float);rows.assign(t.pinned->data(),t.pinned->data()+count);}
+    else rows=std::move(t.rows);
+}
+
+void dsv4f_engram_prefetch::take_into(const std::shared_ptr<job> & j,int slot,float * rows,size_t count) {
+    auto & t=j->tables.at(slot);std::unique_lock<std::mutex> lock(j->mutex);
+    j->cv.wait(lock,[&]{return t.ready;});if(t.error)std::rethrow_exception(t.error);
+    if(t.pinned) {
+        if(ggml_backend_buffer_get_size(t.pinned->buffer)!=count*sizeof(float))throw std::runtime_error("Engram pinned size mismatch");
+        if(t.pinned->data()!=rows)std::memcpy(rows,t.pinned->data(),count*sizeof(float));
+        const char * profile=std::getenv("DSV4F_ENGRAM_ASYNC_PROFILE");
+        if(profile && !std::strcmp(profile,"1"))std::fprintf(stderr,"[dsv4f-engram-direct] tokens=%d slot=%d zero_copy=%d\n",j->nt,slot,int(t.pinned->data()==rows));
+    } else {
+        if(t.rows.size()!=count)throw std::runtime_error("Engram prefetched size mismatch");
+        std::memcpy(rows,t.rows.data(),count*sizeof(float));t.rows.clear();
+    }
+}
+void dsv4f_engram_prefetch::take_packed(const std::shared_ptr<job> & j,int slot,std::vector<uint8_t> & rows) {
+    auto & t=j->tables.at(slot);std::unique_lock<std::mutex> lock(j->mutex);
+    j->cv.wait(lock,[&]{return t.ready;});if(t.error)std::rethrow_exception(t.error);
+    if(!j->packed)throw std::runtime_error("Engram prefetch encoding mismatch");
+    rows=std::move(t.packed);
+}
+std::shared_ptr<dsv4f_engram_buffer> dsv4f_engram_prefetch::buffer(int nt,int width,int slot,ggml_backend_buffer_type_t type) {
+    auto & s=*impl;std::lock_guard<std::mutex> lock(s.mutex);
+    if(!s.direct || s.reader.packed(nt))return {};
+    if(s.buffer_type && (s.buffer_type!=type || s.width!=width))throw std::runtime_error("Engram prefetch buffer type mismatch");
+    if(!s.buffer_type){s.buffer_type=type;s.width=width;}return s.get_buffer(nt,slot);
 }

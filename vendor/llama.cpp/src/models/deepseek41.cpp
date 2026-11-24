@@ -402,7 +402,7 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & m,const llm_
         if(eit!=m.engram_layers.end() && engram_overlap && (engram_overlap==1 || eit!=m.engram_layers.begin()) && kv_dev &&
            !std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(kv_dev)),"ROCm")) {
             if(!in->engram_async)in->engram_async=std::make_unique<dsv4f_engram_async>(*m.engram,N,
-                (m.engram_ngram-1)*m.engram_heads*m.engram_dim,m.engram_layers.size());
+                (m.engram_ngram-1)*m.engram_heads*m.engram_dim,m.engram_layers.size(),mem->engram_prefetch);
             const int slot=eit-m.engram_layers.begin();
             in->engr[slot]=in->engram_async->tensor(ctx0,x,slot,kv_dev);
         }

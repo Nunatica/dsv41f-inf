@@ -1358,13 +1358,27 @@ bool ggml_dsv4f_reserve_vram(int device,size_t bytes,bool allow_reclaim) {
 }
 
 
+static __global__ void engram_unpack(const uint8_t * packed,uint32_t * dst,size_t count,int dim) {
+    const size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if(i>=count)return;
+    const auto * lookup=reinterpret_cast<const uint32_t *>(packed);
+    const auto * row=packed+256*256*sizeof(float)+(i/dim)*(dim+dim/32);
+    dst[i]=lookup[(unsigned(row[dim+(i%dim)/32])<<8)|row[i%dim]];
+}
+
 void ggml_cuda_op_dsv4f_engram(ggml_backend_cuda_context & ctx,ggml_tensor * node) {
     ggml_custom_op_params params;std::memcpy(&params,node->op_params,sizeof(params));
     auto * transfer=(ggml_dsv4f_engram_transfer *)params.userdata;
     CUDA_CHECK(cudaLaunchHostFunc(ctx.stream(),transfer->wait,transfer->userdata));
     // Source is pinned and stable throughout graph replay. The stream callback
     // only waits for the reader; runtime APIs are issued here, outside callback.
-    CUDA_CHECK(cudaMemcpyAsync(node->data,transfer->data,ggml_nbytes(node),cudaMemcpyHostToDevice,ctx.stream()));
+    if(transfer->row_dim) {
+        ggml_cuda_pool_alloc<uint8_t> packed(ctx.pool(),transfer->bytes);
+        CUDA_CHECK(cudaMemcpyAsync(packed.get(),transfer->data,transfer->bytes,cudaMemcpyHostToDevice,ctx.stream()));
+        const size_t count=ggml_nelements(node);
+        engram_unpack<<<(count+255)/256,256,0,ctx.stream()>>>(packed.get(),static_cast<uint32_t *>(node->data),count,transfer->row_dim);
+        CUDA_CHECK(cudaGetLastError());
+    } else CUDA_CHECK(cudaMemcpyAsync(node->data,transfer->data,ggml_nbytes(node),cudaMemcpyHostToDevice,ctx.stream()));
 }
 
 // One warp per token. Selection keeps bias out of the returned probabilities,

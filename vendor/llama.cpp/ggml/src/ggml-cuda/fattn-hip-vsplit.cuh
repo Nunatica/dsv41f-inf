@@ -5,7 +5,7 @@
 // outputs per wave. Each wave retains 128 outputs (64 accumulator VGPRs).
 // The four waves also partition the QK reduction, combining FP32 partials in
 // LDS. Shared K/V data stays in LDS for both GEMMs.
-template<int queries, int kv_rows>
+template<int queries, int kv_rows, bool live_tiles=false>
 __launch_bounds__(queries*64)
 static __global__ void hip_fattn_wmma_vsplit(
         const char * Q, const char * K, const char * V, const char * mask, const char * sinks,
@@ -54,8 +54,17 @@ static __global__ void hip_fattn_wmma_vsplit(
         rowsum=expf(-FATTN_KQ_MAX_OFFSET);
     }
     __syncthreads();
-    const int stop=KV_max ? min(ne11,KV_max[sequence*gridDim.x+blockIdx.x]) : ne11;
-    for(int start=blockIdx.y*kv_rows;start<stop;start+=gridDim.y*kv_rows) {
+    const int * list=nullptr;
+    int stop=ne11;
+    if constexpr(live_tiles) {
+        const int tiles=(ne11+kv_rows-1)/kv_rows;
+        const int per_part=(tiles+gridDim.y-1)/gridDim.y;
+        list=KV_max+((sequence*gridDim.x+blockIdx.x)*gridDim.y+blockIdx.y)*(per_part+1);
+    } else if(KV_max)stop=min(ne11,KV_max[sequence*gridDim.x+blockIdx.x]);
+    const int steps=live_tiles?list[0]:0;
+    for(int iteration=0,start=blockIdx.y*kv_rows;live_tiles?iteration<steps:start<stop;
+            ++iteration,start+=gridDim.y*kv_rows) {
+        if constexpr(live_tiles)start=list[1+iteration];
         bool live=false;
         for(int i=tid;i<queries*kv_rows;i+=nthreads) {
             const int q=query0+i/kv_rows,r=start+i%kv_rows;
@@ -63,7 +72,8 @@ static __global__ void hip_fattn_wmma_vsplit(
             biases[i]=bias;
             live |= __half_as_ushort(bias)!=0xfc00;
         }
-        if(!__syncthreads_or(live))continue;
+        if constexpr(live_tiles)__syncthreads();
+        else if(!__syncthreads_or(live))continue;
         for(int i=tid;i<kv_rows*256;i+=nthreads) {
             const int r=i/256,d=i%256;
             kv[r*stride+d]=start+r<stop ? kbase[(start+r)*(nb11/4)+d] : make_half2(0,0);
@@ -183,9 +193,9 @@ static __global__ void hip_fattn_wmma_vsplit(
 #endif
 }
 
-template<int queries,int rows>
+template<int queries,int rows,bool live_tiles=false>
 static void ggml_hip_fattn_vsplit(ggml_backend_cuda_context & ctx,ggml_tensor * dst) {
     constexpr size_t shared=(queries*8+rows)*260*sizeof(half2)+queries*rows*sizeof(half)+4*(queries*8)*(rows+4)*sizeof(float);
-    launch_fattn<512,queries,8>(ctx,dst,hip_fattn_wmma_vsplit<queries,rows>,queries*2,shared,rows,true,true,false,false,32,false,true);
+    launch_fattn<512,queries,8>(ctx,dst,hip_fattn_wmma_vsplit<queries,rows,live_tiles>,queries*2,shared,rows,true,true,false,false,32,false,true,live_tiles);
 }
 #endif

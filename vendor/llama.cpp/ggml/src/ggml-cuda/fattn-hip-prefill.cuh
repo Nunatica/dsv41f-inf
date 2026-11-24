@@ -68,11 +68,17 @@ static bool ggml_hip_flash_attn_ext_prefill(ggml_backend_cuda_context & ctx, ggm
             k->type==GGML_TYPE_F16 && v->type==GGML_TYPE_F16 && k->data==v->data &&
             k->nb[1]==v->nb[1] && k->nb[2]==v->nb[2];
         if(spill && sparse_shared_f16) {
+            static const bool optimized=[] {
+                const char * value=std::getenv("GGML_HIP_PREFILL_WMMA_OPT");
+                GGML_ASSERT(!value || !std::strcmp(value,"0") || !std::strcmp(value,"1"));
+                return !value || !std::strcmp(value,"1");
+            }();
             static std::atomic<bool> reported_vsplit{false};
             if(debug && std::strcmp(debug,"0")!=0 && !reported_vsplit.exchange(true)) {
-                std::fprintf(stderr,"[hip-prefill-fa] vsplit=1 query_tile=4 kv_tile=16 V/wave=128\n");
+                std::fprintf(stderr,"[hip-prefill-fa] vsplit=1 query_tile=4 kv_tile=16 V/wave=128 wmma_opt=%d\n",int(optimized));
             }
-            ggml_hip_fattn_vsplit<4,16>(ctx,dst);
+            if(optimized)ggml_hip_fattn_vsplit<4,16,true>(ctx,dst);
+            else ggml_hip_fattn_vsplit<4,16>(ctx,dst);
         } else ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 4, 8>(ctx, dst);
     } else {
         constexpr int ncols1 = 4, ncols2 = 8;

@@ -90,6 +90,74 @@ static void async_test(const dsv4f_engram & reader,ggml_backend_t backend) {
         std::printf("Engram async nt=%d later_only=%d %d changing-history replays bitwise PASS\n",nt,int(later_only),replays);
     }
 }
+static void prefetched_async_test(const dsv4f_engram & reader,ggml_backend_t backend) {
+    auto pool=std::make_shared<dsv4f_engram_prefetch>(reader,4,2);
+    struct graph_state {
+        ggml_context * ctx=nullptr;ggml_backend_buffer_t buffer=nullptr;
+        std::unique_ptr<dsv4f_engram_async> pending;ggml_cgraph * graph=nullptr;ggml_tensor * a=nullptr,*b=nullptr;
+        ~graph_state(){if(buffer)ggml_backend_buffer_free(buffer);if(ctx)ggml_free(ctx);}
+    };
+    std::unique_ptr<graph_state> graphs[2];
+    for(int replay=0;replay<4;++replay) {
+        std::vector<int32_t> tokens(117+replay);for(int i=0;i<int(tokens.size());++i)tokens[i]=(i*7+replay*3)%32;
+        pool->hint(tokens.data(),tokens.size(),3,32);
+        const int rounding[]={FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO};std::fesetround(rounding[replay]);
+        for(int pos=0;pos<int(tokens.size());pos+=32) {
+            const int nt=std::min(32,int(tokens.size())-pos),index=nt==32?0:1;
+            auto & g=graphs[index];
+            if(!g) {
+                g=std::make_unique<graph_state>();g->ctx=ggml_init({2<<20,nullptr,true});
+                auto * anchor=ggml_new_tensor_1d(g->ctx,GGML_TYPE_F32,1);ggml_set_input(anchor);
+                g->pending=std::make_unique<dsv4f_engram_async>(reader,nt,6*64,2,pool);
+                g->a=g->pending->tensor(g->ctx,anchor,0,ggml_backend_get_device(backend));
+                g->b=g->pending->tensor(g->ctx,g->a,1,ggml_backend_get_device(backend));
+                g->graph=ggml_new_graph_custom(g->ctx,32,false);ggml_build_forward_expand(g->graph,g->b);
+                ggml_set_output(g->a);ggml_set_output(g->b);g->buffer=ggml_backend_alloc_ctx_tensors(g->ctx,backend);require(g->buffer,"prefetched graph allocation");
+                float zero=0;ggml_backend_tensor_set(anchor,&zero,0,4);
+            }
+            std::vector<int32_t> history(size_t(nt)*4);
+            for(int t=0;t<nt;++t)for(int n=0;n<4;++n)history[4*t+n]=pos+t<n?-1:tokens[pos+t-n];
+            auto job=pool->begin(history,nt,pos,3);require(bool(job),"prefetch integration job");g->pending->start(history,job);
+            require(ggml_backend_graph_compute(backend,g->graph)==GGML_STATUS_SUCCESS,"prefetched graph compute");
+            for(int slot=0;slot<2;++slot) {
+                std::vector<float> expected,actual(nt*6*64);reader.read(slot,history,nt,expected);
+                ggml_backend_tensor_get(slot?g->b:g->a,actual.data(),0,actual.size()*4);
+                require(!std::memcmp(actual.data(),expected.data(),actual.size()*4),"prefetch equal/unequal batch graph bit parity");
+            }
+        }
+        pool->clear();
+        graphs[0].reset();graphs[1].reset();
+        const char * direct=std::getenv("DSV4F_ENGRAM_DIRECT_OUTPUT");
+        if((!direct || !std::strcmp(direct,"1")) && !reader.packed(32)) {
+            auto type=ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            if(!type)type=ggml_backend_dev_buffer_type(ggml_backend_get_device(backend));
+            auto buffer=pool->buffer(32,6*64,0,type);std::weak_ptr<dsv4f_engram_buffer> retained=buffer;buffer.reset();
+            require(!retained.expired(),"prefetch retains two pinned sizes across graph destruction");
+        }
+    }
+    std::fesetround(FE_TONEAREST);ggml_backend_synchronize(backend);
+    std::puts("Engram next-batch async, equal/unequal batches, changing history/fenv bitwise PASS");
+}
+
+static void output_test(const dsv4f_engram & reference,const llama_model_deepseek41 & model,const std::string & dir,const std::vector<int32_t> & history) {
+    for(size_t cap:{size_t(0),size_t(1024),size_t(1<<20)}) {
+        dsv4f_engram::options o;o.lut=true;o.buffered_io=true;o.cache_bytes=cap;dsv4f_engram reader(model,dir,o);
+        for(int rounding:{FE_TONEAREST,FE_DOWNWARD,FE_UPWARD,FE_TOWARDZERO}) {
+            std::fesetround(rounding);
+            for(int slot=0;slot<2;++slot) {
+                std::vector<float> expected,actual;reference.read(slot,history,64,expected);actual.resize(expected.size());
+                reader.read_into(slot,history,64,actual.data(),actual.size());require(!std::memcmp(actual.data(),expected.data(),actual.size()*4),"direct/buffered row bit parity");
+                std::vector<uint8_t> packed;reader.read_packed(slot,history,64,packed);
+                const auto * lut=reinterpret_cast<const uint32_t *>(packed.data());const auto * rows=packed.data()+256*256*sizeof(float);auto * bits=reinterpret_cast<uint32_t *>(actual.data());
+                const int dim=model.engram_dim;
+                for(size_t i=0;i<actual.size();++i){const auto * r=rows+(i/dim)*(dim+dim/32);bits[i]=lut[(unsigned(r[dim+(i%dim)/32])<<8)|r[i%dim]];}
+                require(!std::memcmp(actual.data(),expected.data(),actual.size()*4),"packed all FP8/scale and fenv bit parity");
+            }
+        }
+    }
+    std::fesetround(FE_TONEAREST);
+}
+
 static void prefetch_test(const dsv4f_engram & reader){
     dsv4f_engram_prefetch pool(reader,4,2);
     std::vector<int32_t> tokens(117);for(size_t i=0;i<tokens.size();++i)tokens[i]=(i*7)%32;
@@ -172,6 +240,7 @@ int main(int argc,char ** argv) {
             reader.read(0,history,64,out);require(!std::memcmp(out.data(),expected[0].data(),out.size()*4),"prefill error cache recovery");
             if(had_budget)setenv("DSV4F_RAM_BUDGET_MIB",prior.c_str(),1);else unsetenv("DSV4F_RAM_BUDGET_MIB");
         }
+        output_test(reference,*m,dir.string(),history);
         prefetch_test(reference);
         for(int mode=0;mode<5;++mode) {
             auto opt=base;opt.lut=mode!=0;opt.dedup=mode==2||mode==4;opt.cache_bytes=mode==3?4096:mode==4?1<<20:0;
@@ -192,11 +261,11 @@ int main(int argc,char ** argv) {
         if(argc>1 && !std::strcmp(argv[1],"async-gpu")) {
             ggml_backend_load_all();auto * gpu=ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU,nullptr);
             if(!gpu)return 77;
-            dsv4f_engram::options o;o.lut=true;o.cache_bytes=4096;o.prefill_io=true;
-            dsv4f_engram reader(*m,dir.string(),o);async_test(reader,gpu);ggml_backend_free(gpu);
+            dsv4f_engram::options o;o.lut=true;o.cache_bytes=4096;o.prefill_io=true;o.gpu_fp8=dsv4f_engram::from_env().gpu_fp8;o.buffered_io=dsv4f_engram::from_env().buffered_io;
+            dsv4f_engram reader(*m,dir.string(),o);async_test(reader,gpu);prefetched_async_test(reader,gpu);ggml_backend_free(gpu);
         } else {
             ggml_backend_load_all();auto * cpu=ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU,nullptr);
-            require(cpu,"CPU backend");async_test(reference,cpu);ggml_backend_free(cpu);
+            require(cpu,"CPU backend");async_test(reference,cpu);prefetched_async_test(reference,cpu);ggml_backend_free(cpu);
         }
         // Cached rows must be re-decoded in the caller's floating-point mode.
         {dsv4f_engram::options o;o.lut=true;o.cache_bytes=1<<20;dsv4f_engram reader(*m,dir.string(),o);

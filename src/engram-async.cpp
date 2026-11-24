@@ -1,4 +1,5 @@
 #include "engram.h"
+#include "engram-fp8.h"
 #include "direct-weights.h"
 #include "ggml-backend-moe-cache.h"
 #include "ggml-dsv4f-timeline.h"
@@ -18,14 +19,18 @@ struct dsv4f_engram_async::state {
         state * owner;
         int index;
         ggml_backend_buffer_t buffer=nullptr;
+        std::shared_ptr<dsv4f_engram_buffer> shared_buffer;
         ggml_dsv4f_engram_transfer transfer{};
         bool ready=false;
         double read_us=0;
         std::exception_ptr error;
-        ~slot(){if(buffer)ggml_backend_buffer_free(buffer);}
+        ~slot(){if(buffer && !shared_buffer)ggml_backend_buffer_free(buffer);}
     };
     const dsv4f_engram & reader;
     const int nt,width;
+    const bool packed;
+    const bool direct=[] {const char * v=std::getenv("DSV4F_ENGRAM_DIRECT_OUTPUT");return !v || !std::strcmp(v,"1");}();
+    std::shared_ptr<dsv4f_engram_prefetch> prefetch;
     const bool profile=[] {const char * v=std::getenv("DSV4F_ENGRAM_ASYNC_PROFILE");return v && !std::strcmp(v,"1");}();
     static double now_us(){return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();}
     std::vector<std::unique_ptr<slot>> slots;
@@ -37,7 +42,7 @@ struct dsv4f_engram_async::state {
     std::fenv_t environment;
     std::thread worker;
 
-    state(const dsv4f_engram & r,int n,int w,int count):reader(r),nt(n),width(w),slots(count),worker([this]{run();}){}
+    state(const dsv4f_engram & r,int n,int w,int count,std::shared_ptr<dsv4f_engram_prefetch> pool):reader(r),nt(n),width(w),packed(r.packed(n)),prefetch(std::move(pool)),slots(count),worker([this]{run();}){}
     ~state(){
         {std::unique_lock<std::mutex> lock(mutex);stopping=true;cv.notify_all();}
         worker.join();
@@ -56,11 +61,23 @@ struct dsv4f_engram_async::state {
                 const double started=profile?now_us():0;
                 try {
                     dsv4f_timeline::scope span(p->index==0?"v41 engram/read slot0":"v41 engram/read later");
-                    std::vector<float> rows;
-                    if(pending)dsv4f_engram_prefetch::take(pending,p->index,rows);
-                    else reader.read(p->index,history,nt,rows);
-                    if(rows.size()!=size_t(nt)*width)throw std::runtime_error("Engram async row size mismatch");
-                    std::memcpy(ggml_backend_buffer_get_base(p->buffer),rows.data(),rows.size()*sizeof(float));
+                    if(packed) {
+                        std::vector<uint8_t> rows;
+                        if(pending)dsv4f_engram_prefetch::take_packed(pending,p->index,rows);
+                        else reader.read_packed(p->index,history,nt,rows);
+                        if(rows.size()!=reader.packed_bytes(nt))throw std::runtime_error("Engram packed size mismatch");
+                        std::memcpy(ggml_backend_buffer_get_base(p->buffer),rows.data(),rows.size());
+                    } else if(direct && nt>4) {
+                        auto * target=static_cast<float *>(ggml_backend_buffer_get_base(p->buffer));
+                        if(pending)dsv4f_engram_prefetch::take_into(pending,p->index,target,size_t(nt)*width);
+                        else reader.read_into(p->index,history,nt,target,size_t(nt)*width);
+                    } else {
+                        std::vector<float> rows;
+                        if(pending)dsv4f_engram_prefetch::take(pending,p->index,rows);
+                        else reader.read(p->index,history,nt,rows);
+                        if(rows.size()!=size_t(nt)*width)throw std::runtime_error("Engram async row size mismatch");
+                        std::memcpy(ggml_backend_buffer_get_base(p->buffer),rows.data(),rows.size()*sizeof(float));
+                    }
                 } catch(...){error=std::current_exception();}
                 const double read_us=profile?now_us()-started:0;
                 lock.lock();p->read_us=read_us;p->error=error;p->ready=true;cv.notify_all();lock.unlock();
@@ -76,7 +93,7 @@ struct dsv4f_engram_async::state {
         self.cv.wait(lock,[&]{return s.ready;});
         if(s.error)std::rethrow_exception(s.error);
         if(self.profile)std::fprintf(stderr,"[dsv4f-engram-async] slot=%d tokens=%d bytes=%zu read_us=%.3f wait_us=%.3f\n",
-            s.index,self.nt,size_t(self.nt)*self.width*sizeof(float),s.read_us,now_us()-started);
+            s.index,self.nt,s.transfer.bytes,s.read_us,now_us()-started);
     }
     static void wait_callback(void * opaque){
         // Runtime stream callbacks cannot propagate C++ exceptions or call HIP.
@@ -87,11 +104,18 @@ struct dsv4f_engram_async::state {
     static void compute_cpu(ggml_tensor * dst,int ith,int,void * opaque){
         if(ith)return;
         auto & transfer=*(ggml_dsv4f_engram_transfer *)opaque;
-        wait(transfer.userdata);std::memcpy(dst->data,transfer.data,ggml_nbytes(dst));
+        wait(transfer.userdata);
+        if(transfer.row_dim) {
+            const auto * base=static_cast<const uint8_t *>(transfer.data);
+            const auto * lookup=reinterpret_cast<const uint32_t *>(base);
+            const auto * rows=base+256*256*sizeof(float);
+            auto * out=static_cast<uint32_t *>(dst->data);const int D=transfer.row_dim;
+            for(size_t i=0;i<size_t(ggml_nelements(dst));++i){const auto * r=rows+(i/D)*(D+D/32);out[i]=lookup[(unsigned(r[D+(i%D)/32])<<8)|r[i%D]];}
+        } else std::memcpy(dst->data,transfer.data,ggml_nbytes(dst));
     }
 };
 
-dsv4f_engram_async::dsv4f_engram_async(const dsv4f_engram & r,int nt,int width,int count):impl(new state(r,nt,width,count)){}
+dsv4f_engram_async::dsv4f_engram_async(const dsv4f_engram & r,int nt,int width,int count,std::shared_ptr<dsv4f_engram_prefetch> prefetch):impl(new state(r,nt,width,count,std::move(prefetch))){}
 dsv4f_engram_async::~dsv4f_engram_async()=default;
 bool dsv4f_engram_async::enabled(int index) const{return bool(impl->slots.at(index));}
 ggml_tensor * dsv4f_engram_async::tensor(ggml_context * ctx,ggml_tensor * anchor,int index,ggml_backend_dev_t device){
@@ -100,12 +124,13 @@ ggml_tensor * dsv4f_engram_async::tensor(ggml_context * ctx,ggml_tensor * anchor
     auto buft=ggml_backend_dev_host_buffer_type(device);
     if(!buft && ggml_backend_dev_type(device)==GGML_BACKEND_DEVICE_TYPE_CPU)buft=ggml_backend_dev_buffer_type(device);
     if(!buft)throw std::runtime_error("Engram overlap requires pinned host buffers");
-    const size_t bytes=size_t(s.nt)*s.width*sizeof(float);
-    dsv4f_ram_reservation allocation(bytes);
+    const size_t bytes=s.packed?s.reader.packed_bytes(s.nt):size_t(s.nt)*s.width*sizeof(float);
+    if(s.prefetch && s.direct && s.nt>4 && !s.packed)p->shared_buffer=s.prefetch->buffer(s.nt,s.width,index,buft);
+    dsv4f_ram_reservation allocation(p->shared_buffer?0:bytes);
     if(!allocation)throw std::runtime_error("RAM budget has no room for Engram pinned rows");
-    p->buffer=ggml_backend_buft_alloc_buffer(buft,bytes);
+    p->buffer=p->shared_buffer?p->shared_buffer->buffer:ggml_backend_buft_alloc_buffer(buft,bytes);
     if(!p->buffer)throw std::runtime_error("Engram overlap host allocation failed");
-    p->transfer={state::wait_callback,p.get(),ggml_backend_buffer_get_base(p->buffer),device};
+    p->transfer={state::wait_callback,p.get(),ggml_backend_buffer_get_base(p->buffer),device,bytes,s.packed?s.reader.row_dim():0};
     // Anchor consumption to this layer's incoming hidden state. This avoids
     // reading early just because the Engram projection is graph-independent.
     ggml_tensor * args[]={anchor};

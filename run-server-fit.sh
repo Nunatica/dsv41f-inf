@@ -14,7 +14,7 @@ export DSV4F_ADAPTIVE_ROUTING=0
 # evictable RAM/SSD cache. run-server.sh retains O_DIRECT loading and swap protection.
 export DSV4F_RAM_BUDGET_MIB=0
 export DSV4F_RAM_PRELOAD=0
-export DSV4F_PINNED_WEIGHTS=${DSV4F_PINNED_WEIGHTS:-0}
+export DSV4F_PINNED_WEIGHTS=${DSV4F_PINNED_WEIGHTS:-1}
 export DSV4F_MTP=${DSV4F_MTP:-0}
 
 # This exported model has Q3_K/Q2_0 experts, with no PTQ1_0 tier. Reuse the

@@ -22,9 +22,29 @@ using json=nlohmann::json;
 namespace {
 uint64_t now_ns() {return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 uint64_t mix(uint64_t x) {x^=x>>30;x*=UINT64_C(0xbf58476d1ce4e5b9);x^=x>>27;x*=UINT64_C(0x94d049bb133111eb);return x^(x>>31);}
-void read_exact(int fd,void * out,size_t n,uint64_t off,dsv4f_engram::stats * stats) {
-    if(fcntl(fd,F_GETFL)&O_DIRECT){dsv4f_direct_read(fd,out,n,off);if(stats){++stats->reads;stats->bytes+=n;}return;}
+void read_exact(int fd,void * out,size_t n,uint64_t off,dsv4f_engram::stats * stats,bool buffered=false) {
+    if(!buffered && (fcntl(fd,F_GETFL)&O_DIRECT)){dsv4f_direct_read(fd,out,n,off);if(stats){++stats->reads;stats->bytes+=n;}return;}
     size_t done=0;while(done<n){ssize_t got=pread(fd,(char*)out+done,n-done,off+done);if(stats){++stats->reads;if(got>0)stats->bytes+=got;}if(got<0 && errno==EINTR)continue;if(got<=0)throw std::runtime_error("[dsv4f-engram] truncated or unreadable table");done+=got;}
+}
+// Buffered descriptors keep the OS page cache. Merge requested extents
+// within a page without rounding past EOF; scatter exact bytes afterwards.
+dsv4f_direct_io_stats read_buffered(const dsv4f_direct_request * req,size_t count) {
+    struct range {int fd;uint64_t begin,end;size_t at=0;};
+    std::vector<range> sorted;
+    for(size_t i=0;i<count;++i)sorted.push_back({req[i].fd,req[i].offset,req[i].offset+req[i].bytes});
+    std::sort(sorted.begin(),sorted.end(),[](const range & a,const range & b){return a.fd<b.fd || (a.fd==b.fd && a.begin<b.begin);});
+    std::vector<range> ranges;
+    for(const auto & r:sorted) {
+        if(!ranges.empty() && ranges.back().fd==r.fd && (r.begin<=ranges.back().end || (ranges.back().end-1)/4096==r.begin/4096))ranges.back().end=std::max(ranges.back().end,r.end);
+        else ranges.push_back(r);
+    }
+    size_t bytes=0;for(auto & r:ranges){r.at=bytes;bytes+=r.end-r.begin;}
+    std::vector<uint8_t> storage(bytes);
+    for(const auto & r:ranges)read_exact(r.fd,storage.data()+r.at,r.end-r.begin,r.begin,nullptr,true);
+    for(size_t i=0;i<count;++i)for(const auto & r:ranges)if(r.fd==req[i].fd && r.begin<=req[i].offset && req[i].offset+req[i].bytes<=r.end) {
+        std::memcpy(req[i].output,storage.data()+r.at+req[i].offset-r.begin,req[i].bytes);break;
+    }
+    return {ranges.size(),bytes};
 }
 void write_exact(int fd,const void * data,size_t n) {
     size_t done=0;while(done<n){ssize_t got=write(fd,(const char*)data+done,n-done);if(got<0 && errno==EINTR)continue;if(got<=0)throw std::runtime_error("[dsv4f-engram] trace write failed");done+=got;}
@@ -54,6 +74,7 @@ dsv4f_engram::options dsv4f_engram::from_env() {
     auto flag=[](const char * name,bool fallback=false){const char * v=std::getenv(name);if(!v)return fallback;if(std::strcmp(v,"0") && std::strcmp(v,"1"))throw std::runtime_error(std::string(name)+" must be 0 or 1");return !std::strcmp(v,"1");};
     o.dedup=flag("DSV4F_ENGRAM_DEDUP");o.profile=flag("DSV4F_ENGRAM_PROFILE");
     o.prefill_io=flag("DSV4F_ENGRAM_PREFILL_IO",true);
+    o.buffered_io=flag("DSV4F_ENGRAM_BUFFERED_IO");o.gpu_fp8=flag("DSV4F_ENGRAM_GPU_FP8");
     if(const char * v=std::getenv("DSV4F_ENGRAM_BATCH_IO")) {
         if(std::strcmp(v,"0") && std::strcmp(v,"1"))throw std::runtime_error("DSV4F_ENGRAM_BATCH_IO must be 0 or 1");
         o.batch_io=!std::strcmp(v,"1");
@@ -116,7 +137,19 @@ size_t dsv4f_engram::cache_bytes() const {
 void dsv4f_engram::clear_cache() const {
     for(auto & c:impl->caches){std::lock_guard<std::mutex> lock(c->mutex);std::fill(c->tags.begin(),c->tags.end(),state::entry{});c->clock=0;}
 }
+bool dsv4f_engram::packed(int nt) const {return nt>4 && impl->opts.gpu_fp8 && impl->opts.lut;}
+int dsv4f_engram::row_dim() const {return model.engram_dim;}
+size_t dsv4f_engram::packed_bytes(int nt) const {return 256*256*sizeof(float)+size_t(nt)*(model.engram_ngram-1)*model.engram_heads*(model.engram_dim+model.engram_dim/32);}
 void dsv4f_engram::read(int slot,const std::vector<int32_t> & history,int nt,std::vector<float> & out,stats * result,const std::atomic<bool> * cancel) const {
+    read_impl(slot,history,nt,&out,nullptr,0,nullptr,result,cancel);
+}
+void dsv4f_engram::read_into(int slot,const std::vector<int32_t> & history,int nt,float * out,size_t count,const std::atomic<bool> * cancel) const {
+    read_impl(slot,history,nt,nullptr,out,count,nullptr,nullptr,cancel);
+}
+void dsv4f_engram::read_packed(int slot,const std::vector<int32_t> & history,int nt,std::vector<uint8_t> & out,const std::atomic<bool> * cancel) const {
+    read_impl(slot,history,nt,nullptr,nullptr,0,&out,nullptr,cancel);
+}
+void dsv4f_engram::read_impl(int slot,const std::vector<int32_t> & history,int nt,std::vector<float> * owned,float * target,size_t count_out,std::vector<uint8_t> * packed_out,stats * result,const std::atomic<bool> * cancel) const {
     const auto & m=model;const int N=m.engram_ngram,H=m.engram_heads,D=m.engram_dim,C=(N-1)*H;
     if(slot<0 || size_t(slot)>=tables.size() || nt<0 || history.size()!=size_t(nt)*N)throw std::runtime_error("invalid Engram read geometry");
     const auto & opts=impl->opts;stats st;
@@ -130,34 +163,58 @@ void dsv4f_engram::read(int slot,const std::vector<int32_t> & history,int nt,std
         write_exact(impl->trace_fd,rec,sizeof(rec));write_exact(impl->trace_fd,history.data(),history.size()*sizeof(int32_t));
     }
     const size_t elements=size_t(nt)*C*D;
-    {
-        // Larger ubatches also grow the current/future Engram row buffers.
-        // Reclaim idle expert memory before touching these anonymous pages.
-        const uint64_t growth=elements>out.capacity()?uint64_t(elements-out.capacity())*sizeof(float):0;
+    const size_t output_stride=packed_out?size_t(D+D/32):size_t(D)*sizeof(float);
+    uint8_t * output=nullptr;
+    if(packed_out) {
+        const size_t bytes=packed_bytes(nt);
+        dsv4f_ram_reservation allocation(bytes>packed_out->capacity()?bytes-packed_out->capacity():0);
+        if(!allocation)throw std::runtime_error("RAM budget has no room for packed Engram rows");
+        packed_out->resize(bytes);
+        // A CPU-generated lookup reproduces every FP8/scale result, including
+        // the caller's rounding, FTZ/DAZ and exceptional encodings. GPU decode
+        // only copies those bits; it introduces no floating-point arithmetic.
+        std::array<uint8_t,256> weights;std::array<uint8_t,8> scales;
+        for(int i=0;i<256;++i)weights[i]=i;
+        for(int i=0;i<256;++i){scales.fill(i);dsv4f_engram_fp8::lut(weights.data(),scales.data(),reinterpret_cast<float *>(packed_out->data())+256*i,256);}
+        output=packed_out->data()+256*256*sizeof(float);
+    } else if(owned) {
+        const uint64_t growth=elements>owned->capacity()?uint64_t(elements-owned->capacity())*sizeof(float):0;
         dsv4f_ram_reservation allocation(growth);
         if(!allocation)throw std::runtime_error("RAM budget has no room for Engram output rows");
-        out.resize(elements);
+        owned->resize(elements);output=reinterpret_cast<uint8_t *>(owned->data());
+    } else {
+        if(!target || count_out!=elements)throw std::runtime_error("Engram target size mismatch");
+        output=reinterpret_cast<uint8_t *>(target);
     }
+    auto emit=[&](size_t index,const uint8_t * weights,const uint8_t * scales){
+        if(packed_out){std::memcpy(output+index*output_stride,weights,D);std::memcpy(output+index*output_stride+D,scales,D/32);}
+        else {
+            float * dst=reinterpret_cast<float *>(output+index*output_stride);
+            if(opts.lut)dsv4f_engram_fp8::lut(weights,scales,dst,D);
+            else dsv4f_engram_fp8::baseline(weights,scales,dst,D);
+        }
+    };
+    const bool buffered_prefill=opts.buffered_io && !dsv4f_ram_budget() && nt>1;
     std::vector<uint8_t>w(D),sc(D/32);
     const bool batch_direct=opts.batch_io && nt==1 && dsv4f_ram_budget();
-    const bool prefill_direct=opts.prefill_io && opts.batch_io && nt>1 && dsv4f_ram_budget();
+    const bool prefill_direct=opts.prefill_io && opts.batch_io && nt>1 && (dsv4f_ram_budget() || buffered_prefill);
     struct batch_row {uint64_t row;size_t index;};std::vector<batch_row> batch_rows;
     if(batch_direct || prefill_direct)batch_rows.reserve(std::max(C,64));
     // Per-call dedup is bounded to 32768 rows / at most 1 MiB metadata,
     // independently of the persistent cache. It never survives this batch.
     struct seen {uint64_t row=UINT64_MAX,index=0;};
-    const size_t unique_limit=opts.dedup && nt>1?std::min(size_t(nt)*C,size_t(32768)):0;
+    const size_t unique_limit=(opts.dedup || buffered_prefill) && nt>1?std::min(size_t(nt)*C,size_t(32768)):0;
     size_t buckets=1;while(buckets<unique_limit*2)buckets*=2;
     std::vector<seen> duplicate(unique_limit?buckets:0);size_t n_unique=0;
     auto consume=[&](uint64_t row,size_t index) {
         if(count)++st.rows;
-        float * dst=out.data()+index*D;
+        uint8_t * dst=output+index*output_stride;
         const uint64_t before=measure?now_ns():0;
         if(unique_limit) {
             size_t p=mix(row)&(buckets-1);
             while(duplicate[p].row!=UINT64_MAX && duplicate[p].row!=row)p=(p+1)&(buckets-1);
             if(duplicate[p].row==row) {
-                std::memcpy(dst,out.data()+duplicate[p].index*D,size_t(D)*sizeof(float));
+                std::memcpy(dst,output+duplicate[p].index*output_stride,output_stride);
                 if(count)++st.duplicates;if(measure)st.copy_ns+=now_ns()-before;return;
             }
             if(n_unique<unique_limit){duplicate[p]={row,index};++n_unique;}
@@ -182,8 +239,7 @@ void dsv4f_engram::read(int slot,const std::vector<int32_t> & history,int nt,std
             read_exact(tables[slot].fds,sc.data(),D/32,tables[slot].os+row*(D/32),count?&st:nullptr);
         }
         if(measure){st.io_ns+=now_ns()-at;at=now_ns();}
-        if(opts.lut)dsv4f_engram_fp8::lut(weights,scales,dst,D);
-        else dsv4f_engram_fp8::baseline(weights,scales,dst,D);
+        emit(index,weights,scales);
         if(measure){st.fp8_ns+=now_ns()-at;at=now_ns();}
         if(!hit && cache.sets) {
             std::memcpy(cache.data.data()+victim*stride,w.data(),D);
@@ -236,9 +292,7 @@ void dsv4f_engram::read(int slot,const std::vector<int32_t> & history,int nt,std
         for(const auto & work:items) {
             const uint8_t * weights=work.weights,* scales=work.scales;
             if(work.miss!=SIZE_MAX){weights=raw.data()+work.miss*stride;scales=weights+D;}
-            float * dst=out.data()+work.index*D;
-            if(opts.lut)dsv4f_engram_fp8::lut(weights,scales,dst,D);
-            else dsv4f_engram_fp8::baseline(weights,scales,dst,D);
+            emit(work.index,weights,scales);
         }
         if(measure){st.fp8_ns+=now_ns()-at;at=now_ns();}
         if(cache.sets)for(const auto & work:items)if(work.miss!=SIZE_MAX && cache.tags[work.victim].row==work.row) {
@@ -249,8 +303,8 @@ void dsv4f_engram::read(int slot,const std::vector<int32_t> & history,int nt,std
     };
     auto consume_prefill=[&] {
         const size_t stride=D+D/32;
-        struct miss {uint64_t row;};struct output {size_t index,miss;};
-        std::vector<miss> misses;std::vector<output> outputs;
+        struct miss {uint64_t row;};struct output_row {size_t index,miss;};
+        std::vector<miss> misses;std::vector<output_row> outputs;
         std::unordered_map<uint64_t,size_t> pending;pending.reserve(batch_rows.size());
         misses.reserve(batch_rows.size());outputs.reserve(batch_rows.size());
         for(const auto & row:batch_rows) {
@@ -259,7 +313,7 @@ void dsv4f_engram::read(int slot,const std::vector<int32_t> & history,int nt,std
                 size_t p=mix(row.row)&(buckets-1);
                 while(duplicate[p].row!=UINT64_MAX && duplicate[p].row!=row.row)p=(p+1)&(buckets-1);
                 if(duplicate[p].row==row.row) {
-                    std::memcpy(out.data()+row.index*D,out.data()+duplicate[p].index*D,size_t(D)*sizeof(float));
+                    std::memcpy(output+row.index*output_stride,output+duplicate[p].index*output_stride,output_stride);
                     if(count)++st.duplicates;
                     continue;
                 }
@@ -273,9 +327,7 @@ void dsv4f_engram::read(int slot,const std::vector<int32_t> & history,int nt,std
             }
             if(hit!=SIZE_MAX) {
                 if(count)++st.hits;
-                const auto * data=cache.data.data()+hit*stride;float * dst=out.data()+row.index*D;
-                if(opts.lut)dsv4f_engram_fp8::lut(data,data+D,dst,D);
-                else dsv4f_engram_fp8::baseline(data,data+D,dst,D);
+                const auto * data=cache.data.data()+hit*stride;emit(row.index,data,data+D);
                 continue;
             }
             const auto found=pending.find(row.row);
@@ -289,13 +341,11 @@ void dsv4f_engram::read(int slot,const std::vector<int32_t> & history,int nt,std
             requests.push_back({tables[slot].fds,raw.data()+i*stride+D,size_t(D/32),tables[slot].os+misses[i].row*(D/32)});
         }
         uint64_t at=measure?now_ns():0;
-        const auto io=dsv4f_direct_read_compact(requests.data(),requests.size());
+        const auto io=buffered_prefill?read_buffered(requests.data(),requests.size()):dsv4f_direct_read_compact(requests.data(),requests.size());
         if(count){st.reads+=requests.size();st.bytes+=raw.size();st.batch_requests+=io.requests;st.batch_bytes+=io.bytes;}
         if(measure){st.io_ns+=now_ns()-at;at=now_ns();}
         for(const auto & work:outputs) {
-            const auto * data=raw.data()+work.miss*stride;float * dst=out.data()+work.index*D;
-            if(opts.lut)dsv4f_engram_fp8::lut(data,data+D,dst,D);
-            else dsv4f_engram_fp8::baseline(data,data+D,dst,D);
+            const auto * data=raw.data()+work.miss*stride;emit(work.index,data,data+D);
         }
         if(measure){st.fp8_ns+=now_ns()-at;at=now_ns();}
         // Publish only after every read succeeds; hits were decoded before

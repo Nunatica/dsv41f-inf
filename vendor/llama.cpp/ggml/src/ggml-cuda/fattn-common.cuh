@@ -753,6 +753,56 @@ static __global__ void hip_fattn_mask_to_KV_max_checked(
         KV_max[blockIdx.y*gridDim.x + blockIdx.x] = end;
     }
 }
+
+// Each query tile and split-K partition builds one ascending worklist, shared
+// by every GQA head tile. Exact -inf is the only value considered masked.
+template<int queries>
+__launch_bounds__(256)
+static __global__ void hip_fattn_mask_to_live_tiles(
+        const half * mask,int * lists,int n_queries,int n_rows,int kv_rows,
+        int n_mask_sequences,int64_t s31,int64_t s33) {
+    const int tid=threadIdx.x,lane=tid%32,warp=tid/32;
+    const int tiles=(n_rows+kv_rows-1)/kv_rows;
+    const int per_part=(tiles+gridDim.z-1)/gridDim.z;
+    const int query0=blockIdx.x*queries;
+    mask+=(blockIdx.y%n_mask_sequences)*s33;
+    int * list=lists+((blockIdx.y*gridDim.x+blockIdx.x)*gridDim.z+blockIdx.z)*(per_part+1);
+    __shared__ int counts[8],base;
+    if(!tid)base=0;
+    __syncthreads();
+    for(int first=0;first<per_part;first+=256) {
+        const int tile=(first+tid)*gridDim.z+blockIdx.z;
+        bool live=false;
+        if(tile<tiles) {
+#pragma unroll
+            for(int q=0;q<queries;++q)if(query0+q<n_queries) {
+                for(int r=0;r<kv_rows;++r)if(tile*kv_rows+r<n_rows)
+                    live |= __half_as_ushort(mask[(query0+q)*s31+tile*kv_rows+r])!=0xfc00;
+            }
+        }
+        int prefix=int(live);
+        for(int delta=1;delta<32;delta*=2) {
+            const int value=__shfl_up_sync(0xffffffff,prefix,delta,32);
+            if(lane>=delta)prefix+=value;
+        }
+        if(lane==31)counts[warp]=prefix;
+        __syncthreads();
+        if(!warp) {
+            int value=lane<8?counts[lane]:0;
+            for(int delta=1;delta<8;delta*=2) {
+                const int previous=__shfl_up_sync(0xffffffff,value,delta,32);
+                if(lane>=delta)value+=previous;
+            }
+            if(lane<8)counts[lane]=value;
+        }
+        __syncthreads();
+        if(live)list[1+base+(warp?counts[warp-1]:0)+prefix-1]=tile*kv_rows;
+        __syncthreads();
+        if(!tid)base+=counts[7];
+        __syncthreads();
+    }
+    if(!tid)list[0]=base;
+}
 #endif
 
 template<int D, int ncols1, int ncols2> // D == head size
@@ -1010,7 +1060,8 @@ template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool scan_small_queries = false
+    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const bool scan_small_queries = false,
+    const bool live_kv_tiles = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1143,7 +1194,7 @@ void launch_fattn(
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
-    const bool scan_mask = !use_sparse && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (scan_small_queries || Q->ne[1] >= 1024 || Q->ne[3] > 1);
+    const bool scan_mask = !live_kv_tiles && !use_sparse && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (scan_small_queries || Q->ne[1] >= 1024 || Q->ne[3] > 1);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
@@ -1259,6 +1310,22 @@ void launch_fattn(
             dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
             dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
         }
+    }
+
+    if(live_kv_tiles) {
+#if defined(GGML_USE_HIP)
+        GGML_ASSERT(!stream_k && !use_sparse && mask && mask->ne[2]==1);
+        const int tiles=(K->ne[1]+nbatch_fa-1)/nbatch_fa;
+        const int per_part=(tiles+parallel_blocks-1)/parallel_blocks;
+        KV_max.alloc(size_t(ntiles_x)*Q->ne[3]*parallel_blocks*(per_part+1));
+        const auto params=ggml_cuda_kernel_launch_params(dim3(ntiles_x,Q->ne[3],parallel_blocks),dim3(256,1,1),0,main_stream);
+        ggml_cuda_kernel_launch(hip_fattn_mask_to_live_tiles<ncols1>,params,
+            (const half *)mask->data,KV_max.ptr,int(Q->ne[1]),int(K->ne[1]),nbatch_fa,int(mask->ne[3]),
+            int64_t(mask->nb[1]/sizeof(half)),int64_t(mask->nb[3]/sizeof(half)));
+        CUDA_CHECK(cudaGetLastError());
+#else
+        GGML_ABORT("Live KV tiles require HIP");
+#endif
     }
 
     float scale         = 1.0f;

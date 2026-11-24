@@ -68,6 +68,21 @@ With resident weights, the optional `DSV4F_PREFILL_CACHE=1` path reuses resident
 
 Implementation: [phase-specific graph reservation](vendor/llama.cpp/src/llama-context.cpp), [VRAM budgeting](vendor/llama.cpp/ggml/src/ggml-cuda/dsv4f-memory.cuh), [cache reclamation and growth](vendor/llama.cpp/ggml/src/ggml-cuda/dsv4f-service.cu), [prefill streaming](vendor/llama.cpp/ggml/src/ggml-cuda/dsv4f-prefill.cu), [scratch layout](vendor/llama.cpp/ggml/src/ggml-dsv4f-prefill.h).
 
+## RDNA3 WMMA attention worklists
+
+`GGML_HIP_PREFILL_WMMA_OPT=1` builds one ordered list of live KV tiles for each
+query tile and split-K partition, then shares it across the GQA head tiles.
+This avoids repeating empty-tile mask scans in the existing D512 WMMA kernel.
+Only exact negative infinity is masked; KV traversal and FP32 arithmetic keep
+their original order. The lists are rebuilt on GPU for every execution,
+including graph replay with changed masks.
+
+The option defaults to `1`; set it to `0` to use the previous path. It applies inside the existing RDNA3 V-split path:
+shared F16 K/V, sparse visibility bounds, and the existing alignment and shape
+checks. Other attention paths retain their dispatch. Measurements and tests are
+in [the prefill trial report](PREFILL_OPTIMIZATION_TRIALS.md).
+
+
 # Parallel computation on cpu offloading
 
 ## Computing cache hits and misses concurrently on CPU and GPU
@@ -147,5 +162,38 @@ Prefetch results are reused only when token history, position, sequence, batch s
 Both `OVERLAP` settings accept `0` for the synchronous path, `1` for asynchronous reads at all Engram layers, or `2` for asynchronous reads excluding the first Engram table. The V4.1 graph connects next-batch prefetch only when all tables use the asynchronous path.
 
 `DSV4F_ENGRAM_PROFILE=1` records row reads, cache hits, FP8 conversion, and related timings. `DSV4F_ENGRAM_ASYNC_PROFILE=1` records asynchronous read/wait times and prefetch reuse. Account for warm versus cold row caches and OS page-cache versus SSD I/O behavior when checking whether GPU waits actually decrease.
+
+The Engram prefill options have these defaults:
+
+| Setting | Default | Behavior |
+| --- | --- | --- |
+| `DSV4F_ENGRAM_DIRECT_OUTPUT` | `1` | Converts directly into pinned output buffers, with an LRU cache of two batch sizes retained across graph rebuilds |
+| `DSV4F_ENGRAM_BUFFERED_IO` | `0` | Enables bounded, page-local read coalescing and batch deduplication with resident weights (`DSV4F_RAM_BUDGET_MIB=0`) |
+| `DSV4F_ENGRAM_GPU_FP8` | `0` | Uploads original FP8 rows and scales, then reconstructs the exact FP32 values on the GPU |
+
+Set an option to `0` to disable it. Packed FP8 takes precedence over direct
+FP32 output; buffer reuse applies when the FP32 path is selected.
+
+Direct output applies to asynchronous batches with more than four tokens.
+With prompt prefetch enabled, the current graph and a different-sized future
+batch share stable pinned buffers. Equal-sized lookahead uses a separate vector
+to avoid overwriting data still consumed by the GPU. Cached pinned allocations
+remain resident between requests. History, position, sequence and floating-point
+environment checks still control prefetch adoption.
+
+Buffered coalescing requires `DSV4F_ENGRAM_BATCH_IO=1` and
+`DSV4F_ENGRAM_PREFILL_IO=1`. It merges only requested extents within a page,
+keeps reads within file bounds, and scatters results into the original row order.
+The existing positive-budget O_DIRECT path is preserved.
+
+Packed transfer applies to asynchronous batches with more than four tokens and
+`DSV4F_ENGRAM_DECODE=lut`. Each table includes a 256-KiB CPU-generated lookup of
+all FP8/scale results in the caller's floating-point environment. GPU unpacking
+copies those FP32 bits without arithmetic. This retains rounding, FTZ/DAZ and
+exceptional-value behavior. It uses temporary GPU workspace and takes precedence
+over direct FP32 output when both flags are set. Synchronous consumers still use
+the regular FP32 reader. CPU preparation savings can already be hidden by
+overlap; see the [trial results](PREFILL_OPTIMIZATION_TRIALS.md) for end-to-end
+measurements and limitations.
 
 Implementation: [row reads and cache](src/engram.cpp), [FP8 LUT](src/engram-fp8.h), [asynchronous reader for the current batch](src/engram-async.cpp), [next-batch prefetch](src/engram-prefetch.cpp), [GPU stream transfers](vendor/llama.cpp/ggml/src/ggml-cuda/dsv4f-service.cu).
