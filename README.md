@@ -129,7 +129,7 @@ See [Adaptive expert pruning](./ADAPTIVE_EXPERT_PRUNING.md) for setup, routing a
 
 You can enable looped transformer to improve output quality.
 
-See [Looped transformer](./LOOPED_TRANSFORMER.md) for setup, runtime settings,
+See [Looped transformer](./LOOPED_TRANSFORMER.md) for setup, runtime settings and detailed description.
 
 ### Dynamic quantization with imatrix.
 

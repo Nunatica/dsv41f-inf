@@ -4,7 +4,7 @@ The fit launcher enables a local recurrent-depth adapter for DeepSeek V4.1.
 See the [Looped DeepSeek-V4.1 article](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/)
 and its [reference implementation](https://github.com/jasontitus/mlx-stq-trainer/tree/main/vllm_loop).
 
-Get adapter file from [here](https://github.com/jasontitus/dsv41-loop-eval/releases)
+Get adapter file from [here](https://github.com/jasontitus/dsv41-loop-eval/releases).
 
 ## Setup and runtime settings
 
