@@ -23,7 +23,6 @@ class ResidentFitLauncherTest(unittest.TestCase):
                             'print(json.dumps({"env":dict(os.environ),"args":sys.argv[1:],"cwd":os.getcwd()}))\n')
         launcher.chmod(0o755)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('DSV4F_') and k not in ('MODEL', 'LOAD_TIMEOUT')}
-        self.env['DSV4F_LOOP'] = '0'
 
     def run_launcher(self, overrides=None, args=('--dry-run',)):
         return subprocess.run([str(self.folder / 'run-server-fit.sh'), *args],
@@ -37,12 +36,25 @@ class ResidentFitLauncherTest(unittest.TestCase):
         values = json.loads(result.stdout)
         expected = {'DSV4F_RAM_FIT': '0', 'DSV4F_ADAPTIVE_PRUNING': '0', 'DSV4F_ADAPTIVE_ROUTING': '0',
                     'DSV4F_RAM_BUDGET_MIB': '0', 'MODEL': str(self.model),
-                    'DSV4F_RAM_PRELOAD': '0', 'DSV4F_PINNED_WEIGHTS': '1', 'DSV4F_MTP': '0',
+                    'DSV4F_RAM_PRELOAD': '0', 'DSV4F_PINNED_WEIGHTS': '1', 'DSV4F_MTP': '0', 'DSV4F_LOOP': '0',
                     'DSV4F_EXPERT_CACHE_MIB': '14336', 'DSV4F_V41_CACHE_Q3_MIB': '12288',
                     'DSV4F_V41_CACHE_Q2_MIB': '2048', 'DSV4F_V41_CACHE_PTQ_MIB': '0'}
         self.assertEqual({k: values['env'][k] for k in expected}, expected)
         self.assertEqual(values['cwd'], str(self.folder))
         self.assertEqual(values['args'], ['--dry-run'])
+
+    def test_loop_settings_are_forwarded_to_common_launcher(self):
+        settings = {'DSV4F_LOOP': '1', 'DSV4F_LOOP_DIR': '/common-launcher-validates-this',
+                    'DSV4F_LOOP_PASSES': '4', 'DSV4F_LOOP_CD_OMEGA': '0.25'}
+        result = self.run_launcher(settings)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = json.loads(result.stdout)['env']
+        self.assertEqual({key: env[key] for key in settings}, settings)
+        result = self.run_launcher({'DSV4F_LOOP': '1'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = json.loads(result.stdout)['env']
+        for key in ('DSV4F_LOOP_DIR', 'DSV4F_LOOP_PASSES', 'DSV4F_LOOP_CD_OMEGA'):
+            self.assertNotIn(key, env)
 
     def test_model_paths_and_arguments_are_preserved(self):
         model = self.folder / 'exported model with spaces.gguf'

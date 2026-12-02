@@ -1,6 +1,6 @@
 # Looped transformer
 
-The fit launcher enables a local recurrent-depth adapter for DeepSeek V4.1.
+The launchers support a local recurrent-depth adapter for DeepSeek V4.1.
 See the [Looped DeepSeek-V4.1 article](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/)
 and its [reference implementation](https://github.com/jasontitus/mlx-stq-trainer/tree/main/vllm_loop).
 
@@ -10,24 +10,29 @@ Get adapter file from [here](https://github.com/jasontitus/dsv41-loop-eval/relea
 
 Run the commands below from the repository root.
 
-The fit launcher enables the local recurrent-depth adapter at
-`models/r5a-000300` by default. It reads the original
+Looping is disabled by default (`DSV4F_LOOP=0`). Set `DSV4F_LOOP=1` to enable it
+with either `run-server-fit.sh` or `run-server.sh`. The fit launcher forwards
+this switch; `run-server.sh` handles the related defaults and bundle validation.
+
+When enabled, the adapter path defaults to `models/r5a-000300`. The engine reads the original
 `loop.json`, entry and core/coda safetensors directly; no conversion or Python
 packages are required. SHA256 and tensor geometry checks reject incompatible
 or incomplete bundles.
 
 ```bash
-./run-server-fit.sh --dry-run
-./run-server-fit.sh                              # 2 passes, LoopCD off
-DSV4F_LOOP_PASSES=3 ./run-server-fit.sh            # 3 passes
-DSV4F_LOOP_PASSES=2 DSV4F_LOOP_CD_OMEGA=0.3 ./run-server-fit.sh
-DSV4F_LOOP_PASSES=1 ./run-server-fit.sh            # Stock graph/weights with bundle validation
-DSV4F_LOOP=0 ./run-server-fit.sh                   # Stock mode, no adapter files required
-DSV4F_LOOP_DIR=/path/to/checkpoint ./run-server-fit.sh
+./run-server-fit.sh                              # Stock mode, no adapter files required
+DSV4F_LOOP=1 ./run-server-fit.sh --dry-run
+DSV4F_LOOP=1 ./run-server-fit.sh                  # 2 passes, LoopCD off
+DSV4F_LOOP=1 DSV4F_LOOP_PASSES=3 ./run-server-fit.sh
+DSV4F_LOOP=1 DSV4F_LOOP_PASSES=2 DSV4F_LOOP_CD_OMEGA=0.3 ./run-server-fit.sh
+DSV4F_LOOP=1 DSV4F_LOOP_PASSES=1 ./run-server-fit.sh # Stock graph/weights with bundle validation
+DSV4F_LOOP=1 DSV4F_LOOP_DIR=/path/to/checkpoint ./run-server-fit.sh
 ```
 
 `DSV4F_LOOP_PASSES` accepts `1..4` (default `2`; 4 reuses the last trained entry), and
 `DSV4F_LOOP_CD_OMEGA` accepts `0..1` (default `0`, previous-pass reference).
+With `DSV4F_LOOP=0`, the common launcher clears the related settings so an
+inherited adapter path cannot enable looping implicitly.
 
 ## Execution
 

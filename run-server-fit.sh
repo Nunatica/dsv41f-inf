@@ -17,17 +17,8 @@ export DSV4F_RAM_PRELOAD=0
 export DSV4F_PINNED_WEIGHTS=${DSV4F_PINNED_WEIGHTS:-1}
 export DSV4F_MTP=${DSV4F_MTP:-0}
 
-# R5-A recurrent-depth adapter; one pass remains the stock model path.
-export DSV4F_LOOP=${DSV4F_LOOP:-1}
-case "$DSV4F_LOOP" in 0|1) ;; *) echo 'DSV4F_LOOP must be 0 or 1.' >&2; exit 1;; esac
-if [[ $DSV4F_LOOP == 1 ]]; then
-    export DSV4F_LOOP_DIR="${DSV4F_LOOP_DIR:-$ROOT/models/r5a-000300}"
-    export DSV4F_LOOP_PASSES=${DSV4F_LOOP_PASSES:-2}
-    export DSV4F_LOOP_CD_OMEGA=${DSV4F_LOOP_CD_OMEGA:-0}
-    python3 "$ROOT/scripts/loop_info.py" "$DSV4F_LOOP_DIR"
-else
-    unset DSV4F_LOOP_DIR DSV4F_LOOP_PASSES DSV4F_LOOP_CD_OMEGA
-fi
+# Common launcher handles the adapter settings when explicitly enabled.
+export DSV4F_LOOP=${DSV4F_LOOP:-0}
 
 # This exported model has Q3_K/Q2_0 experts, with no PTQ1_0 tier. Reuse the
 # entire aggregate ceiling instead of inheriting the DSX launcher's 8:1:5 split.

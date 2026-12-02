@@ -269,6 +269,17 @@ unset GGML_CUDA_NO_PINNED
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-$DSV4F_CPU_THREADS}
 export HOST=${HOST:-0.0.0.0} PORT=${PORT:-8080}
 export API_KEY=${API_KEY:-dummykey}
+# R5-A recurrent-depth adapter, shared by direct and fit launches.
+export DSV4F_LOOP=${DSV4F_LOOP:-0}
+case "$DSV4F_LOOP" in 0|1) ;; *) echo 'DSV4F_LOOP must be 0 or 1.' >&2; exit 1;; esac
+if [[ $DSV4F_LOOP == 1 ]]; then
+    export DSV4F_LOOP_DIR="${DSV4F_LOOP_DIR:-$ROOT/models/r5a-000300}"
+    export DSV4F_LOOP_PASSES=${DSV4F_LOOP_PASSES:-2}
+    export DSV4F_LOOP_CD_OMEGA=${DSV4F_LOOP_CD_OMEGA:-0}
+    python3 "$ROOT/scripts/loop_info.py" "$DSV4F_LOOP_DIR"
+else
+    unset DSV4F_LOOP_DIR DSV4F_LOOP_PASSES DSV4F_LOOP_CD_OMEGA
+fi
 # Disabled by default, MTP makes it slower for vram limited system.
 export DSV4F_MTP=${DSV4F_MTP:-0}
 case "$DSV4F_MTP" in 0|1) ;; *) echo 'DSV4F_MTP must be 0 or 1.' >&2; exit 1;; esac

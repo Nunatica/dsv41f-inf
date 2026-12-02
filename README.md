@@ -128,6 +128,7 @@ See [Adaptive expert pruning](./ADAPTIVE_EXPERT_PRUNING.md) for setup, routing a
 ### Looped transformer
 
 You can enable looped transformer to improve output quality.
+Set `DSV4F_LOOP=1` to enable it (default: `0`, off).
 
 See [Looped transformer](./LOOPED_TRANSFORMER.md) for setup, runtime settings and detailed description.
 
