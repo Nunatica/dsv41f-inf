@@ -124,6 +124,7 @@ def main():
                              'engine_options': {k: child_env[k] for k in (
                                  'DSV4F_RAM_BUDGET_MIB', 'DSV4F_RAM_RESERVE_MIB', 'DSV4F_RAM_CACHE_MIB', 'DSV4F_RAM_UNLOCK_IO', 'DSV4F_RAM_PRELOAD', 'DSV4F_LOAD_PIPELINE_MIB', 'DSV4F_ADAPTIVE_ROUTING', 'DSV4F_ADAPTIVE_PRUNING',
                                  'DSV4F_RAM_FIT', 'DSV4F_IMATRIX', 'DSV4F_FIT_RESERVE_MIB',
+                                 'DSV4F_LOOP', 'DSV4F_LOOP_DIR', 'DSV4F_LOOP_PASSES', 'DSV4F_LOOP_CD_OMEGA',
                                  'DSV4F_CPU_THREADS', 'DSV4F_VRAM_HEADROOM_MIB', 'DSV4F_VRAM_GUARD_MIB', 'DSV4F_EXPERT_CACHE_MIB',
                                  'DSV4F_WHOLE_EXPERT', 'DSV4F_BATCH_TRANSFERS', 'DSV4F_GPU_JOIN',
                                  'DSV4F_PINNED_COMPUTE', 'DSV4F_PINNED_WEIGHTS', 'DSV4F_EXPERT_GRAPHS', 'DSV4F_FUSED_HC_MIX',

@@ -26,8 +26,8 @@ For the differential policy, use **`DSV4F_ADAPTIVE_PRUNING=30` for dsx 2.6 bpw**
 
 | Model | More conservative | Recommended starting point | Memory-priority candidate | Experimental range |
 | --- | ---: | ---: | ---: | ---: |
-| dsx 2.6 bpw | `25` | **`30`** | `35` | `40`–`50` |
-| UD-Q4_K_XL | `15` | **`20`** | `25` | `30`–`50` |
+| dsx 2.6 bpw | `20` | **`25`** | `30` | `35`–`50` |
+| UD-Q4_K_XL | `10` | **`15`** | `20` | `25`–`50` |
 
 These ranges are judgments based on the currently collected histories, not measured quality thresholds. Use the memory-priority candidate when the additional savings matter, and compare output quality with pruning disabled before adopting it. Different workloads or more complete histories can change the appropriate setting; the difference between the two models' recommendations does not establish that one model inherently tolerates pruning better.
 

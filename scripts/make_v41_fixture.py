@@ -15,6 +15,7 @@ rng=np.random.default_rng(41)
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('output',nargs='?',type=Path,default=Path('/tmp/dsv4f-v41-fixture/DeepSeek-V4.1-Flash-1017-dsx-2.6bit.gguf'))
 parser.add_argument('--mtp',action='store_true',help='also create a small DSpark raw binary/JSON sidecar')
+parser.add_argument('--loop',action='store_true',help='also create a recurrent-depth adapter with numerical oracles')
 parser.add_argument('--native-experts',action='store_true',help='native MXFP4 experts with imatrix and pruning history for RAM-fit tests')
 parser.add_argument('--indexer-heads',type=int,choices=[2,4,32,64],default=2)
 parser.add_argument('--indexer-topk',type=int,default=8)
@@ -84,6 +85,51 @@ def write_gguf(path,metadata,items):
  head+=bytes(-len(head)%32)
  path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(head+payload);print(path,len(head+payload))
 path=args.output;write_gguf(path,meta,tensors)
+if args.loop:
+ import hashlib
+ bundle=path.with_suffix('.loop');bundle.mkdir(exist_ok=True)
+ def safe(file,values):
+  header={'__metadata__':{'format':'test'}};payload=bytearray()
+  for key,value in values.items():
+   value=np.asarray(value,dtype='<f4');data=value.tobytes()
+   header[key]={'dtype':'F32','shape':list(value.shape),'data_offsets':[len(payload),len(payload)+len(data)]};payload+=data
+  h=json.dumps(header).encode();h+=b' '*(-len(h)%8)
+  file.write_bytes(struct.pack('<Q',len(h))+h+payload)
+  return hashlib.sha256(file.read_bytes()).hexdigest()
+ entry={};er=5;rank=3
+ for p in (1,2):
+  for key,shape in [('gs',(4,D)),('gm',(4,D)),('a',(2*D,er)),('b',(er,D))]:
+   entry[f'entry.p{p}.{key}']=rng.normal(0,.08,shape).astype(np.float32)
+ targets=['shexp_w1','shexp_w2','shexp_w3','wkv','wo_a','wo_b','wq_a','wq_b']
+ lm={'format':'sushi-dsv41-loop-v1','core':[1,2],'coda':[2],'passes':3,'entry_rank':er,'hidden':D,'hc_mult':4,'lora_rank':rank,'lora_scale':2.,'lora_round':'trainer','control':False,'adapters':{}}
+ lm['entry_sha256']=safe(bundle/'entry.safetensors',entry)
+ adapters={}
+ for role,layers in [('core',[1]),('coda',[2])]:
+  directory=bundle/role;directory.mkdir(exist_ok=True);values={}
+  for l in layers:
+   roles=[('attn.linears.wq_a',D,RQ),('attn.linears.wq_b',RQ,NH*DH),('attn.linears.wkv',D,DH),('attn.linears.wo_b',OG*OL,D),('ffn.shared_experts.w1',D,FF),('ffn.shared_experts.w3',D,FF),('ffn.shared_experts.w2',FF,D)]
+   roles += [(f'attn.linears.wo_a.g{g}',NH*DH//OG,OL) for g in range(OG)]
+   for name,ni,no in roles:
+    values[f'blocks.{l}.{name}.lora_a']=rng.normal(0,.025,(ni,rank)).astype(np.float32)
+    values[f'blocks.{l}.{name}.lora_b']=rng.normal(0,.025,(rank,no)).astype(np.float32)
+  digest=safe(directory/'adapter.safetensors',values);adapters.update(values)
+  lm['adapters'][role]={'layers':layers,'targets':targets,'adapter_sha256':digest}
+  cfg={'format':'exl3-mlx-deepseek-short-text-v1-wide1','adapter_sha256':digest,'rank':rank,'alpha':6.,'adapter_layers':layers,'expert_adapter_layers':[],'targets':targets,'wo_a_groups':OG}
+  (directory/'adapter_config.json').write_text(json.dumps(cfg))
+ (bundle/'loop.json').write_text(json.dumps(lm))
+ # Independent row-major NumPy reference for loaded/transposed adapter math.
+ anchor=rng.normal(0,1,(3,4,D)).astype(np.float32);state=rng.normal(0,1,(3,4,D)).astype(np.float32)
+ rms=lambda x:np.sqrt(np.mean(x*x,axis=-1,keepdims=True)+np.float32(1e-6))
+ ns=state/rms(state);na=anchor/rms(anchor);ew=lambda k:entry[f'entry.p2.{k}']
+ expected=anchor+np.tanh(ew('gs'))*(ns*rms(anchor)/rms(ns)-anchor)+ew('gm')*((np.concatenate([ns,na],axis=-1)@ew('a'))@ew('b'))
+ pushed=state+np.float32(.3)*(state-anchor);contrast=pushed*rms(state)/rms(pushed)
+ oracle={'anchor':anchor.reshape(-1).tolist(),'state':state.reshape(-1).tolist(),'entry':expected.reshape(-1).tolist(),'contrast':contrast.reshape(-1).tolist(),'projections':[]}
+ for key,a in adapters.items():
+  if not key.endswith('.lora_a'):continue
+  key=key.removesuffix('.lora_a');b=adapters[key+'.lora_b']
+  x=rng.normal(0,1,(3,a.shape[0])).astype(np.float32);base=rng.normal(0,1,(3,b.shape[1])).astype(np.float32)
+  oracle['projections'].append({'key':key,'in':x.reshape(-1).tolist(),'base':base.reshape(-1).tolist(),'out':(base+np.float32(2)*((x@a)@b)).reshape(-1).tolist(),'ni':a.shape[0],'no':b.shape[1]})
+ (bundle/'oracle.json').write_text(json.dumps(oracle))
 if args.native_experts:
  importance=[];history={}
  for name,shape,ty,_ in tensors:

@@ -3,6 +3,7 @@
 #include "llama-cparams.h"
 #include "llama-io.h"
 #include "engram.h"
+#include "dsv41-loop.h"
 #include <stdexcept>
 #include <algorithm>
 #include <cstring>
@@ -12,18 +13,19 @@ llama_kv_cache_dsv41::llama_kv_cache_dsv41(const llama_model_deepseek41 & m,cons
     // A batch must not overwrite the preceding SWA window before its first
     // query reads it. Two extra rows also cover a ratio-2 pair at an odd edge.
     window_capacity=std::min(capacity, uint32_t(GGML_PAD(m.hparams.n_swa+p.n_ubatch+2,256)));
-    layers41.resize(m.hparams.n_layer());
+    layers41.resize(m.loop?m.loop->cache_layers(m.hparams.n_layer()):m.hparams.n_layer());
     size_t resident=0,host_bytes=0;
     for(size_t il=0;il<layers41.size();++il) {
+        const int physical=m.loop?m.loop->physical_layer(il,m.hparams.n_layer()):il;
         auto gc=ggml_context_ptr(ggml_init({32*ggml_tensor_overhead(),nullptr,true}));auto & l=layers41[il];
         auto tensor=[&](ggml_type t,int d,int n,const char * role){auto * x=ggml_new_tensor_2d(gc.get(),t,d,n);ggml_format_name(x,"cache_v41_%s_l%zu",role,il);return x;};
         const int dh=m.hparams.n_embd_head_k();l.raw=tensor(type,dh,window_capacity,"raw");
-        if(m.ratios[il] && m.kv_sources[il]==(int)il) {
-            const int nc=(capacity+m.ratios[il]-1)/m.ratios[il]+1;
+        if(m.ratios[physical] && m.kv_sources[physical]==physical) {
+            const int nc=(capacity+m.ratios[physical]-1)/m.ratios[physical]+1;
             l.comp=tensor(type,dh,nc,"comp");l.idx=tensor(type,m.idx_dim,nc,"idx");
-            if(m.ratios[il]==2){l.state=tensor(GGML_TYPE_F32,dh,window_capacity,"pool");l.score=tensor(GGML_TYPE_F32,dh,window_capacity,"score");}
+            if(m.ratios[physical]==2){l.state=tensor(GGML_TYPE_F32,dh,window_capacity,"pool");l.score=tensor(GGML_TYPE_F32,dh,window_capacity,"score");}
         }
-        auto buft=p.offload_kqv?ggml_backend_dev_buffer_type(m.dev_layer(il)):ggml_backend_cpu_buffer_type();
+        auto buft=p.offload_kqv?ggml_backend_dev_buffer_type(m.dev_layer(physical)):ggml_backend_cpu_buffer_type();
         auto buf=ggml_backend_buffer_ptr(ggml_backend_alloc_ctx_tensors_from_buft(gc.get(),buft));
         if(!buf)throw std::runtime_error("[dsv4f-v41] KV allocation failed");ggml_backend_buffer_clear(buf.get(),0);
         resident+=ggml_backend_buffer_get_size(buf.get());
@@ -36,7 +38,7 @@ llama_kv_cache_dsv41::llama_kv_cache_dsv41(const llama_model_deepseek41 & m,cons
                 host_bytes+=ggml_nbytes(pair.second->host);
             }
             if(!m.hparams.no_alloc) {
-                auto * dev=m.dev_layer(il);
+                auto * dev=m.dev_layer(physical);
                 const bool gpu=p.offload_kqv && ggml_backend_dev_type(dev)!=GGML_BACKEND_DEVICE_TYPE_CPU;
                 auto hbuft=gpu?ggml_backend_dev_host_buffer_type(dev):ggml_backend_cpu_buffer_type();
                 if(!hbuft)throw std::runtime_error("V4.1 rollback history requires pinned host buffers");
@@ -91,7 +93,8 @@ std::map<ggml_backend_buffer_type_t,size_t> llama_kv_cache_dsv41::memory_breakdo
 // absolute-position layouts are rejected explicitly by the version marker.
 void llama_kv_cache_dsv41::state_write(llama_io_write_i & io,llama_seq_id seq,llama_state_seq_flags flags) const {
     llama_kv_cache::state_write(io,seq,flags);
-    const uint32_t layout[]={0x56343102,capacity};io.write(layout,sizeof(layout));
+    const uint32_t layout[]={model41.loop?0x56343103u:0x56343102u,capacity};io.write(layout,sizeof(layout));
+    if(model41.loop)io.write(model41.loop->signature.data(),64);
     for(auto & l:layers41) {
         for(auto * t:{l.comp,l.idx})if(t)io.write_tensor(t,0,ggml_nbytes(t));
         for(auto pair:{std::make_pair(l.raw,&l.raw_history),std::make_pair(l.state,&l.state_history),std::make_pair(l.score,&l.score_history)}) {
@@ -104,7 +107,8 @@ void llama_kv_cache_dsv41::state_read(llama_io_read_i & io,llama_seq_id seq,llam
     if(engram_prefetch)engram_prefetch->clear();
     llama_kv_cache::state_read(io,seq,flags);
     uint32_t layout[2];io.read(layout,sizeof(layout));
-    if(layout[0]!=0x56343102 || layout[1]!=capacity)throw std::runtime_error("incompatible V4.1 cache session layout");
+    if(layout[0]!=(model41.loop?0x56343103u:0x56343102u) || layout[1]!=capacity)throw std::runtime_error("incompatible V4.1 cache session layout");
+    if(model41.loop){char signature[64];io.read(signature,64);if(std::memcmp(signature,model41.loop->signature.data(),64))throw std::runtime_error("incompatible V4.1 loop adapter/depth/LoopCD session");}
     for(auto & l:layers41) {
         for(auto * t:{l.comp,l.idx})if(t)io.read_tensor(t,0,ggml_nbytes(t));
         for(auto pair:{std::make_pair(l.raw,&l.raw_history),std::make_pair(l.state,&l.state_history),std::make_pair(l.score,&l.score_history)}) {

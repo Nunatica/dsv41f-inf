@@ -125,6 +125,12 @@ Target model is too large to load entirely into RAM on many systems. The high-qu
 
 See [Adaptive expert pruning](./ADAPTIVE_EXPERT_PRUNING.md) for setup, routing and loading behavior, memory savings, and history-based setting recommendations.
 
+### Looped transformer
+
+You can enable looped transformer to improve output quality.
+
+See [Looped transformer](./LOOPED_TRANSFORMER.md) for setup, runtime settings,
+
 ### Dynamic quantization with imatrix.
 
 Get imatrix from [here](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/imatrix_unsloth.gguf_file) to build your model.

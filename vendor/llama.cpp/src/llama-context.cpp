@@ -16,6 +16,7 @@
 #include "llama.h"
 #include "llama-kv-cache-dsv41.h"
 #include "models/deepseek41.h"
+#include "dsv41-loop.h"
 #include "engram.h"
 #include "direct-weights.h"
 
@@ -2529,6 +2530,11 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         for (const auto & lora : model.loras) {
             res += lora->get_n_nodes();
         }
+    }
+
+    if(model.arch==LLM_ARCH_DEEPSEEK41) {
+        const auto & m=static_cast<const llama_model_deepseek41 &>(model);
+        if(m.loop)res=res*m.loop->passes+16*m.loop->tensors.size();
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

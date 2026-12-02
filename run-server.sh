@@ -167,7 +167,8 @@ export DSV4F_GPU_SERVICE=${DSV4F_GPU_SERVICE:-1}
 export DSV4F_GPU_WAIT=${DSV4F_GPU_WAIT:-callback}
 export DSV4F_SKIP_NO_MISS=${DSV4F_SKIP_NO_MISS:-1}
 case "$DSV4F_SKIP_NO_MISS" in 0|1) ;; *) echo 'DSV4F_SKIP_NO_MISS must be 0 or 1.' >&2; exit 1;; esac
-export DSV4F_TAIL_SKIP=${DSV4F_TAIL_SKIP:-5}
+#export DSV4F_TAIL_SKIP=${DSV4F_TAIL_SKIP:-5}
+export DSV4F_TAIL_SKIP=${DSV4F_TAIL_SKIP:-0}
 if [[ ! $DSV4F_TAIL_SKIP =~ ^(0|[1-9]|[1-5][0-9]|6[0-3])$ ]]; then
     echo 'DSV4F_TAIL_SKIP must be 0..63 (0 disables it).' >&2; exit 1
 fi

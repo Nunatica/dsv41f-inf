@@ -23,6 +23,7 @@ class ResidentFitLauncherTest(unittest.TestCase):
                             'print(json.dumps({"env":dict(os.environ),"args":sys.argv[1:],"cwd":os.getcwd()}))\n')
         launcher.chmod(0o755)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith('DSV4F_') and k not in ('MODEL', 'LOAD_TIMEOUT')}
+        self.env['DSV4F_LOOP'] = '0'
 
     def run_launcher(self, overrides=None, args=('--dry-run',)):
         return subprocess.run([str(self.folder / 'run-server-fit.sh'), *args],

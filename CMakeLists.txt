@@ -17,6 +17,7 @@ set(DSV4F_PROJECT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/fit-export.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/routing-table.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41-mtp.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/dsv41-loop.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/moe.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/route.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/mxfp4.cpp"
@@ -40,7 +41,7 @@ endif()
 target_include_directories(llama PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/vendor/llama.cpp/ggml/src")
 target_include_directories(server-context PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(llama PRIVATE vendor/llama.cpp/vendor)
-target_link_libraries(llama PRIVATE ggml-cpu)
+target_link_libraries(llama PRIVATE ggml-cpu vendor::hash)
 option(DSV4F_CPU_LTO "Enable Release LTO for CPU inference and server targets" ON)
 if(DSV4F_CPU_LTO)
     include(CheckIPOSupported)
@@ -419,7 +420,13 @@ add_test(NAME gpu-service-spin-only COMMAND dsv4f-service-test callback zero-cac
 set_tests_properties(gpu-service-spin-only PROPERTIES ENVIRONMENT "DSV4F_SERVICE_WAIT=legacy;DSV4F_SERVICE_CALLBACK_SPIN_US=20" TIMEOUT 120)
 set_tests_properties(gpu-v41-zero-cache PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 add_executable(dsv4f-v41-graph-test tests/v41-graph.cpp)
-target_include_directories(dsv4f-v41-graph-test PRIVATE vendor/llama.cpp/ggml/src vendor/llama.cpp/src)
+add_executable(dsv4f-v41-loop-test tests/v41-loop.cpp)
+add_executable(dsv4f-v41-loop-inference-test tests/v41-loop-inference.cpp)
+target_include_directories(dsv4f-v41-loop-inference-test PRIVATE src vendor/llama.cpp/src vendor/llama.cpp/ggml/src)
+target_link_libraries(dsv4f-v41-loop-inference-test PRIVATE llama ggml)
+target_include_directories(dsv4f-v41-loop-test PRIVATE src vendor/llama.cpp/src vendor/llama.cpp/vendor)
+target_link_libraries(dsv4f-v41-loop-test PRIVATE llama ggml)
+target_include_directories(dsv4f-v41-graph-test PRIVATE src vendor/llama.cpp/ggml/src vendor/llama.cpp/src)
 target_link_libraries(dsv4f-v41-graph-test PRIVATE llama ggml)
 add_executable(dsv4f-v41-compact-kv-test tests/v41-compact-kv.cpp)
 target_include_directories(dsv4f-v41-compact-kv-test PRIVATE vendor/llama.cpp/ggml/src)
@@ -493,6 +500,35 @@ target_link_libraries(dsv4f-v41-mtp-test PRIVATE llama llama-common ggml-cpu)
 # available Python explicitly to include these tests in CTest.
 set(DSV4F_TEST_PYTHON "" CACHE FILEPATH "Python with NumPy for V4.1 fixture tests")
 if(DSV4F_TEST_PYTHON)
+    set(loop_fixture_base "${CMAKE_BINARY_DIR}/v41-loop-fixture/DeepSeek-V4.1-Flash-1017-dsx-2.6bit")
+    add_test(NAME v41-loop-fixture COMMAND "${DSV4F_TEST_PYTHON}" "${CMAKE_SOURCE_DIR}/scripts/make_v41_fixture.py" "${loop_fixture_base}.gguf" --loop)
+    set_tests_properties(v41-loop-fixture PROPERTIES FIXTURES_SETUP loop_fixture TIMEOUT 60)
+    foreach(device IN ITEMS cpu gpu)
+        set(loop_gpu_arg "")
+        if(device STREQUAL "gpu")
+            set(loop_gpu_arg --gpu)
+        endif()
+        add_test(NAME v41-loop-math-${device} COMMAND dsv4f-v41-loop-test "${loop_fixture_base}.gguf" "${loop_fixture_base}.loop" ${loop_gpu_arg})
+        set_tests_properties(v41-loop-math-${device} PROPERTIES FIXTURES_REQUIRED loop_fixture TIMEOUT 120 SKIP_RETURN_CODE 77
+            ENVIRONMENT "DSV4F_MTP=0;DSV4F_ENGRAM_DIR=${loop_fixture_base}.engram;GGML_CUDA_MOE_CACHE=0")
+        if(device STREQUAL "cpu")
+            set_property(TEST v41-loop-math-cpu APPEND PROPERTY ENVIRONMENT "ROCR_VISIBLE_DEVICES=-1" "HIP_VISIBLE_DEVICES=-1" "CUDA_VISIBLE_DEVICES=-1")
+        endif()
+        foreach(depth IN ITEMS 1 2 3 4)
+            add_test(NAME v41-loop-depth-${depth}-${device} COMMAND dsv4f-v41-loop-inference-test "${loop_fixture_base}.gguf" ${loop_gpu_arg})
+            set_tests_properties(v41-loop-depth-${depth}-${device} PROPERTIES FIXTURES_REQUIRED loop_fixture TIMEOUT 180 SKIP_RETURN_CODE 77
+                ENVIRONMENT "DSV4F_MTP=0;DSV4F_LOOP_DIR=${loop_fixture_base}.loop;DSV4F_LOOP_PASSES=${depth};DSV4F_LOOP_CD_OMEGA=0.3;DSV4F_ENGRAM_DIR=${loop_fixture_base}.engram;GGML_CUDA_MOE_CACHE=0;DSV4F_CPU_THREADS=4")
+            if(device STREQUAL "cpu")
+                set_property(TEST v41-loop-depth-${depth}-cpu APPEND PROPERTY ENVIRONMENT "ROCR_VISIBLE_DEVICES=-1" "HIP_VISIBLE_DEVICES=-1" "CUDA_VISIBLE_DEVICES=-1")
+            endif()
+        endforeach()
+    endforeach()
+    # The stock GPU fixture has pre-existing MMQ/indexer differences across
+    # ubatches. Test full prefill/decode parity on CPU; GPU tests above verify
+    # replay using identical batch boundaries plus an independent math oracle.
+    add_test(NAME v41-loop-prefill-cpu COMMAND dsv4f-v41-graph-test "${loop_fixture_base}.gguf")
+    set_tests_properties(v41-loop-prefill-cpu PROPERTIES FIXTURES_REQUIRED loop_fixture TIMEOUT 120
+        ENVIRONMENT "DSV4F_MTP=0;DSV4F_LOOP_DIR=${loop_fixture_base}.loop;DSV4F_LOOP_PASSES=3;DSV4F_LOOP_CD_OMEGA=0.3;DSV4F_ENGRAM_DIR=${loop_fixture_base}.engram;GGML_CUDA_MOE_CACHE=0;DSV4F_CPU_THREADS=4;ROCR_VISIBLE_DEVICES=-1;HIP_VISIBLE_DEVICES=-1;CUDA_VISIBLE_DEVICES=-1")
     set(mtp_fixture_base "${CMAKE_BINARY_DIR}/v41-fixture/DeepSeek-V4.1-Flash-1017-dsx-2.6bit")
     set(mtp_fixture "${mtp_fixture_base}.gguf")
     add_test(NAME v41-mtp-fixture COMMAND "${DSV4F_TEST_PYTHON}" "${CMAKE_SOURCE_DIR}/scripts/make_v41_fixture.py" "${mtp_fixture}" --mtp)

@@ -4,7 +4,9 @@
 #include <memory>
 
 class dsv4f_engram;
+struct dsv41_loop;
 struct llama_model_deepseek41 : public llama_model_base {
+    friend struct dsv41_loop;
     explicit llama_model_deepseek41(const llama_model_params & p) : llama_model_base(p) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -26,6 +28,7 @@ struct llama_model_deepseek41 : public llama_model_base {
     int dspark_block=0, dspark_noise=0, dspark_experts=0, dspark_used=0, dspark_rank=0;
     std::vector<int32_t> dspark_layers;
     std::shared_ptr<dsv4f_engram> engram;
+    std::shared_ptr<dsv41_loop> loop;
     ggml_tensor * W(int layer,const std::string & role) const;
     ggml_tensor * routing_bias(int layer) const;
     struct graph : public llm_graph_context {

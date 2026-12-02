@@ -10,7 +10,7 @@
 #include <cstring>
 #include <filesystem>
 static std::vector<float> run(llama_model * model,int ub,bool gpu,bool long_context) {
-    auto p=llama_context_default_params();p.n_ctx=long_context?1024:128;p.n_batch=512;p.n_ubatch=ub;p.n_seq_max=1;p.n_threads=12;p.n_threads_batch=12;p.type_k=GGML_TYPE_Q8_0;p.type_v=GGML_TYPE_Q8_0;p.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;p.offload_kqv=gpu;
+    auto p=llama_context_default_params();p.n_ctx=long_context?1024:128;p.n_batch=long_context?512:128;p.n_ubatch=ub;p.n_seq_max=1;p.n_threads=12;p.n_threads_batch=12;p.type_k=GGML_TYPE_Q8_0;p.type_v=GGML_TYPE_Q8_0;p.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;p.offload_kqv=gpu;p.op_offload=gpu;
     auto * ctx=llama_init_from_model(model,p);if(!ctx)return {};
     std::vector<float> out;const int n=long_context?769:33,nv=llama_vocab_n_tokens(llama_model_get_vocab(model));
     std::vector<llama_token> prompt(n);for(int i=0;i<n;++i)prompt[i]=2+i%30;
@@ -59,7 +59,7 @@ static std::vector<float> run(llama_model * model,int ub,bool gpu,bool long_cont
 static bool cross_window_restore(llama_model * model,bool gpu) {
     auto p=llama_context_default_params();p.n_ctx=1024;p.n_batch=512;p.n_ubatch=1;p.n_seq_max=1;
     p.n_threads=p.n_threads_batch=12;p.type_k=p.type_v=GGML_TYPE_Q8_0;
-    p.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;p.offload_kqv=gpu;
+    p.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_ENABLED;p.offload_kqv=gpu;p.op_offload=gpu;
     auto * source=llama_init_from_model(model,p);if(!source)return false;
     auto token=[&](llama_context * c,int pos) {
         auto b=llama_batch_init(1,0,1);b.n_tokens=1;b.token[0]=2+pos%30;b.pos[0]=pos;

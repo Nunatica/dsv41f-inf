@@ -5,6 +5,7 @@
 #include "llama-kv-cache-dsv41.h"
 #include "llama-cparams.h"
 #include "engram.h"
+#include "dsv41-loop.h"
 #include "ggml-dsv4f-timeline.h"
 #include "moe.h"
 #include "routing-table.h"
@@ -244,6 +245,7 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         }
         std::fprintf(stderr,"[dsv4f-v41] static expert maps: %zu tensors, %zu bytes, %zu allocated bytes, %zu devices%s\n",count,bytes,allocated,groups.size(),hparams.no_alloc?" (no-alloc)":"");
     }
+    if(const char * dir=std::getenv("DSV4F_LOOP_DIR"))if(*dir)loop=std::make_shared<dsv41_loop>(*this,dir);
     if(!hparams.no_alloc && !engram_layers.empty()){const char * path=std::getenv("DSV4F_ENGRAM_DIR");if(!path)throw std::runtime_error("set DSV4F_ENGRAM_DIR to the original FP8 shards");engram=std::make_shared<dsv4f_engram>(*this,path);}
 }
 
@@ -364,14 +366,45 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & m,const llm_
     std::map<int,ggml_tensor*> candidates;
     std::map<int,ggml_tensor*> comps,indices;
     ggml_tensor * scratch=nullptr;
+    ggml_tensor * anchor=nullptr,*anchor_pre=nullptr,*prior_pass=nullptr;
+    decltype(selected) anchor_selected;
+    decltype(candidates) anchor_candidates;
+    std::vector<std::pair<int,int>> execution;
     for(int l=0;l<n_layer;++l) {
+        if(m.loop && l==m.loop->begin) {
+            for(int pass=0;pass<m.loop->passes;++pass)
+                for(int layer=m.loop->begin;layer<m.loop->end;++layer)execution.emplace_back(layer,pass);
+            l=m.loop->end-1;
+        } else execution.emplace_back(l,0);
+    }
+    for(const auto & step:execution) {
+        const int l=step.first,pass=step.second;
+        if(m.loop && l==m.loop->begin) {
+            if(!pass){anchor=x;anchor_pre=previous;anchor_selected=selected;anchor_candidates=candidates;}
+            else {
+                prior_pass=x;x=m.loop->entry(ctx0,pass,anchor,x);previous=anchor_pre;
+                selected=anchor_selected;candidates=anchor_candidates;
+            }
+        }
+        if(m.loop && l==m.loop->end && prior_pass)x=m.loop->contrast(ctx0,x,prior_pass);
+        const bool adapted=m.loop && m.loop->adapted(l,pass);
+        auto project=[&](const char * weight,const char * role,ggml_tensor * input) {
+            auto * base=ggml_mul_mat(ctx0,m.W(l,weight),input);
+            return adapted?m.loop->project(ctx0,l,role,input,base):base;
+        };
+        // Sources in the frozen prelude are shared by all passes. Sources
+        // inside the recurrent core belong to the current (or final) pass.
+        auto cache_id=[&](int layer) {
+            const int p=m.loop && l>=m.loop->end?m.loop->passes-1:pass;
+            return m.loop?m.loop->cache_index(layer,p,n_layer):layer;
+        };
         if((size_t)l<cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[l]) {
             // DSpark is trained on the uniform HC mean ENTERING each tapped layer.
             auto * mean=ggml_mean(ctx0,ggml_cont(ctx0,ggml_permute(ctx0,x,1,0,2,3)));
             res->t_layer_inp[l]=ggml_reshape_2d(ctx0,mean,D,N);
             cb(res->t_layer_inp[l],"layer_inp",l);ggml_build_forward_expand(gf,res->t_layer_inp[l]);
         }
-        const int r=m.ratios[l];auto & cache=mem->layers41[l];
+        const int r=m.ratios[l];auto & cache=mem->layers41[cache_id(l)];
         // Match the existing HIP sparse path's packed KV layout and tile size.
         // CPU and dense attention have different FP16 reduction partitions;
         // leave those paths intact rather than changing their rounding.
@@ -386,7 +419,7 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & m,const llm_
             !std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(kv_dev)),"ROCm") &&
             (!sparse_env || std::strcmp(sparse_env,"0")) &&
             GGML_PAD(int(mem->window_capacity)+dense_nc,256)>=std::max(2048,2*sparse_rows);
-        auto * direct_comp=r?mem->layers41.at(m.kv_sources[l]).comp:nullptr;
+        auto * direct_comp=r?mem->layers41.at(cache_id(m.kv_sources[l])).comp:nullptr;
         // A cross-device compressed cache must keep the existing gather on its
         // owner; moving the whole cache to this custom operation would regress.
         const bool direct_kv=compact_kv && cache.raw->type==GGML_TYPE_Q8_0 &&
@@ -419,9 +452,9 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & m,const llm_
         }
         ggml_tensor * ap,*ao,*ac;mixes(x,l,"attn",&ap,&ao,&ac);
         auto * xn=norm(ggml_dsv4_hc_pre(ctx0,x,previous),m.W(l,"attn_norm.weight"));
-        auto * qr=norm(ggml_mul_mat(ctx0,m.W(l,"attn_q_a.weight"),xn),m.W(l,"attn_q_a_norm.weight"));
-        auto * q=rope(ggml_reshape_3d(ctx0,ggml_mul_mat(ctx0,m.W(l,"attn_q_b.weight"),qr),DH,NH,N),pos,r);
-        auto * kv=fq(flat(rope(ggml_reshape_3d(ctx0,norm(ggml_mul_mat(ctx0,m.W(l,"attn_kv.weight"),xn),m.W(l,"attn_kv_a_norm.weight")),DH,1,N),pos,r),DH,N),0);
+        auto * qr=norm(project("attn_q_a.weight","attn.linears.wq_a",xn),m.W(l,"attn_q_a_norm.weight"));
+        auto * q=rope(ggml_reshape_3d(ctx0,project("attn_q_b.weight","attn.linears.wq_b",qr),DH,NH,N),pos,r);
+        auto * kv=fq(flat(rope(ggml_reshape_3d(ctx0,norm(project("attn_kv.weight","attn.linears.wkv",xn),m.W(l,"attn_kv_a_norm.weight")),DH,1,N),pos,r),DH,N),0);
         auto * raw=ggml_set_rows(ctx0,cache.raw,kv,in->raw_slots);ggml_build_forward_expand(gf,raw);
         auto archive=[&](ggml_dsv41_history & history,ggml_tensor * t){auto * op=ggml_dsv41_archive(ctx0,&history,t,in->raw_slots,in->raw_positions);if(op)ggml_build_forward_expand(gf,op);};
         archive(cache.raw_history,raw);
@@ -521,7 +554,19 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & m,const llm_
         auto * o=ggml_reshape_3d(ctx0,result,DH,NH,N);
         o=rope(ggml_reshape_3d(ctx0,o,DH,NH,N),pos,r,true);o=ggml_permute(ctx0,ggml_reshape_3d(ctx0,o,NH*DH/m.og,m.og,N),0,2,1,3);
         auto * wa=ggml_reshape_3d(ctx0,m.W(l,"attn_output_a.weight"),NH*DH/m.og,m.ol,m.og);auto * oa=ggml_permute(ctx0,ggml_mul_mat(ctx0,wa,o),0,2,1,3);
-        auto * att=ggml_mul_mat(ctx0,m.W(l,"attn_output_b.weight"),flat(oa,m.ol*m.og,N));
+        if(adapted) {
+            auto * base=ggml_permute(ctx0,oa,0,2,1,3);
+            ggml_tensor * joined=nullptr;
+            for(int g=0;g<m.og;++g) {
+                auto * input=ggml_view_2d(ctx0,o,o->ne[0],N,o->nb[1],g*o->nb[2]);
+                auto * group=ggml_view_2d(ctx0,base,m.ol,N,base->nb[1],g*base->nb[2]);
+                group=m.loop->project(ctx0,l,"attn.linears.wo_a.g"+std::to_string(g),input,group);
+                group=ggml_reshape_3d(ctx0,group,m.ol,N,1);
+                joined=joined?ggml_concat(ctx0,joined,group,2):group;
+            }
+            oa=ggml_permute(ctx0,joined,0,2,1,3);
+        }
+        auto * att=project("attn_output_b.weight","attn.linears.wo_b",flat(oa,m.ol*m.og,N));
         x=ggml_dsv4_hc_post(ctx0,att,x,ao,ac);
         ggml_tensor * fp,*fo,*fc;mixes(x,l,"ffn",&fp,&fo,&fc);auto * fn=norm(ggml_dsv4_hc_pre(ctx0,x,ap),m.W(l,"ffn_norm.weight"));
         // OpenBMB LES predictor: current post-attention normalized state times
@@ -558,8 +603,8 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & m,const llm_
             auto * scores=ggml_sqrt(ctx0,ggml_softplus(ctx0,router));ids=ggml_cont(ctx0,ggml_top_k(ctx0,ggml_add(ctx0,scores,m.routing_bias(l)),hparams.n_expert_used(l)));
             probs=ggml_reshape_3d(ctx0,ggml_get_rows(ctx0,ggml_reshape_3d(ctx0,scores,1,hparams.n_expert,N),ids),1,hparams.n_expert_used(l),N);if(m.norm_topk){auto * pw=ggml_reshape_2d(ctx0,probs,hparams.n_expert_used(l),N);probs=ggml_reshape_3d(ctx0,ggml_div(ctx0,pw,ggml_scale_bias(ctx0,ggml_sum_rows(ctx0,pw),1.f,1e-20f)),1,hparams.n_expert_used(l),N);}probs=ggml_scale(ctx0,probs,m.scaling);
         }
-        auto * gt=ggml_mul_mat(ctx0,m.W(l,"ffn_gate_shexp.weight"),fn);
-        auto * up=ggml_mul_mat(ctx0,m.W(l,"ffn_up_shexp.weight"),fn);
+        auto * gt=project("ffn_gate_shexp.weight","ffn.shared_experts.w1",fn);
+        auto * up=project("ffn_up_shexp.weight","ffn.shared_experts.w3",fn);
         const char * shared_fused=std::getenv("DSV4F_V41_SHARED_FUSED");
         const bool fuse_shared=N==1 && kv_dev &&
             !std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(kv_dev)),"ROCm") &&
@@ -568,7 +613,7 @@ llama_model_deepseek41::graph::graph(const llama_model_deepseek41 & m,const llm_
             (!shared_fused || std::strcmp(shared_fused,"0"));
         auto * hidden=fuse_shared?ggml_swiglu_clamp(ctx0,gt,up,m.clamp):
             ggml_swiglu_split(ctx0,ggml_clamp(ctx0,gt,-INFINITY,m.clamp),ggml_clamp(ctx0,up,-m.clamp,m.clamp));
-        ggml_tensor * sum=ggml_mul_mat(ctx0,m.W(l,"ffn_down_shexp.weight"),hidden);
+        ggml_tensor * sum=project("ffn_down_shexp.weight","ffn.shared_experts.w2",hidden);
         std::vector<ggml_tensor *> pending;
         for(auto & e:m.tiers[l]){auto * mapping=e.mapping;if(!mapping){mapping=input(GGML_TYPE_I32,1,hparams.n_expert,"v41_local_expert_ids");in->maps.push_back({mapping,&e.local});}
             ggml_tensor * weight,*lid;
