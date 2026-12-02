@@ -80,7 +80,7 @@ The launcher defaults to `MODEL=models/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00001
 | `DSV4F_ADAPTIVE_PRUNING` | `0` | `0`: off; `1..50`: target percentage of routed expert weight bytes to exclude, with per-layer selections based on historical usage per byte. Mutually exclusive with routing. |
 | `DSV4F_RAM_PRELOAD` | `0` | `1`: preload experts at startup when the RAM budget is positive; `0`: disabled. |
 | `DSV4F_EXPERT_CACHE_MIB` | `14336` | Existing aggregate VRAM expert-cache ceiling. |
-| `DSV4F_TAIL_SKIP` | `5` | Skip missing experts selected only at zero-based top-k positions `>= R` across a small pass; `0` computes all routes. Approximate: changes output, without renormalizing the remaining weights. |
+| `DSV4F_TAIL_SKIP` | `0` | Skip missing experts selected only at zero-based top-k positions `>= R` across a small pass; `0` computes all routes. Approximate: changes output, without renormalizing the remaining weights. |
 | `DSV4F_TAIL_SKIP_MAX_TOKENS` | `16` | Maximum pass size for tail skip. Currently the GPU service handles 1–4 tokens; streamed prefill is unchanged. |
 
 ```bash
