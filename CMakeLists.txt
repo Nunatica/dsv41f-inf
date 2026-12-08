@@ -494,7 +494,7 @@ add_test(NAME gpu-fq-store-fusion-parity COMMAND dsv4f-fq-store-test)
 set_tests_properties(gpu-fq-store-fusion-parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180 ENVIRONMENT "DSV4F_MTP=0")
 
 add_executable(dsv4f-v41-mtp-test tests/v41-mtp.cpp)
-target_include_directories(dsv4f-v41-mtp-test PRIVATE vendor/llama.cpp/src vendor/llama.cpp/common)
+target_include_directories(dsv4f-v41-mtp-test PRIVATE src vendor/llama.cpp/src vendor/llama.cpp/common)
 target_link_libraries(dsv4f-v41-mtp-test PRIVATE llama llama-common ggml-cpu)
 # The fixture builder uses NumPy, like the existing V4.1 fixtures. Configure an
 # available Python explicitly to include these tests in CTest.

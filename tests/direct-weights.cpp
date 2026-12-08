@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -16,6 +17,7 @@
 
 static void require(bool ok,const char * why){if(!ok)throw std::runtime_error(why);}
 int main() {
+    unsetenv("DSV4F_MODEL_MIRRORING");
     setenv("DSV4F_RAM_BUDGET_MIB","131072",1);
     setenv("DSV4F_RAM_CACHE_MIB","1",1);
     setenv("DSV4F_RAM_RESERVE_MIB","4",1);
@@ -222,6 +224,130 @@ int main() {
         require(after.prefill_io_requests-before.prefill_io_requests==1 &&
             after.prefill_merged_planes-before.prefill_merged_planes==3,"adjacent planes not merged");
         ggml_backend_buffer_free(sorted_buffer);ggml_free(sorted_ctx);
+        setenv("DSV4F_PREFILL_IO_SORT","0",1);
+    }
+    // The sidecar follows the logical first shard (not the resolved fd).
+    // Split a single adjacent run across devices without changing packed IDs,
+    // duplicate leases, unaligned boundaries, or the short final sector.
+    {
+        const std::string first=std::string(path)+".gguf", manifest=std::string(path)+".mirror.json";
+        const std::string copy=std::string(path)+".copy";
+        const int mirror=open(copy.c_str(),O_CREAT|O_EXCL|O_RDWR,0600);
+        require(mirror>=0,"create mirror");
+        auto * mc=ggml_init({1<<20,nullptr,true});
+        auto * mt=ggml_new_tensor_3d(mc,GGML_TYPE_F32,128,128,4);
+        auto open_buffer=[&] {
+            return dsv4f_direct_weights_buffer({{mt,fd,offset,1,{60,61,62,63}}},{first,"logical-part.gguf"});
+        };
+        auto reject=[&] {
+            try {ggml_backend_buffer_free(open_buffer());}
+            catch(const std::runtime_error &){return;}
+            throw std::runtime_error("invalid mirror accepted");
+        };
+        setenv("DSV4F_MODEL_MIRRORING","0",1);
+        ggml_backend_buffer_free(open_buffer()); // No manifest needed.
+        mt=ggml_new_tensor_3d(mc,GGML_TYPE_F32,128,128,4);
+        setenv("DSV4F_MODEL_MIRRORING","1",1);
+        reject();
+        std::ofstream(manifest) << "{\"logical-part.gguf\":123}";
+        reject();
+        std::ofstream(manifest) << "{\"logical-part.gguf\":[\"" << copy.substr(copy.rfind('/')+1) << "\"]}";
+        reject(); // Wrong size.
+        require(ftruncate(mirror,expected.size())==0,"size empty mirror");
+        reject(); // Right size, wrong contents.
+        auto restore=[&] {
+            require(pwrite(mirror,expected.data(),expected.size(),0)==ssize_t(expected.size()),"write mirror");
+            require(fsync(mirror)==0,"flush mirror");
+        };
+        restore();
+        auto * mb=open_buffer();
+        setenv("DSV4F_PREFILL_IO_SORT","1",1);
+        const int ids[]={3,0,2,1,0};
+        const void * ptrs[5], *out[5]{};size_t sizes[5];
+        for(int i=0;i<5;++i){ptrs[i]=(char*)mt->data+ids[i]*plane;sizes[i]=plane;}
+        // Force a short mirror read after validation. This proves the mirror
+        // participates, and a failed batch must leave no partially cached data.
+        require(ftruncate(mirror,0)==0,"truncate mirror");
+        bool failed=false;
+        try {ggml_dsv4f_host_weights.acquire_prefill(ptrs,sizes,out,5);}
+        catch(const std::runtime_error &){failed=true;}
+        require(failed,"prefill did not read the mirror");
+        restore();
+        ggml_dsv4f_host_weights_stats before{},after{};
+        ggml_dsv4f_host_weights.statistics(&before);
+        ggml_dsv4f_host_weights.acquire_prefill(ptrs,sizes,out,5);
+        for(int i=0;i<5;++i) {
+            require(!std::memcmp(out[i],expected.data()+offset+(60+ids[i])*plane,plane),"mirrored prefill bytes");
+            ggml_dsv4f_host_weights.release(out[i]);
+        }
+        ggml_dsv4f_host_weights.statistics(&after);
+        require(after.reads-before.reads==4 && after.prefill_io_requests-before.prefill_io_requests==2,
+                "expected one merged request per file");
+        ggml_backend_buffer_free(mb);
+
+        // Pipelined startup uses the same distribution even without scan sorting.
+        // The first single read uses the original, then preload uses both copies.
+        mt=ggml_new_tensor_3d(mc,GGML_TYPE_F32,128,128,4);
+        mb=open_buffer();
+        require(ftruncate(mirror,0)==0,"truncate preload mirror");
+        {
+            ggml_dsv4f_host_lease lease(mt->data,plane);
+            require(!std::memcmp(lease.data,expected.data()+offset+60*plane,plane),"ordinary demand bytes");
+        }
+        setenv("DSV4F_LOAD_PIPELINE_MIB","1",1);
+        failed=false;
+        try {dsv4f_preload_experts();}
+        catch(const std::runtime_error &){failed=true;}
+        require(failed,"preload did not read the mirror");
+        restore();
+        const auto retry=dsv4f_preload_experts();
+        require(retry.planes==4 && retry.read_bytes==3*allocated_plane,"retry mirrored preload");
+        for(int i=0;i<4;++i) {
+            ggml_dsv4f_host_lease lease((char*)mt->data+i*plane,plane);
+            require(!std::memcmp(lease.data,expected.data()+offset+(60+i)*plane,plane),"mirrored preload bytes");
+        }
+        unsetenv("DSV4F_LOAD_PIPELINE_MIB");
+        ggml_backend_buffer_free(mb);
+        // Decode batches also use both replicas and drain failures.
+        mt=ggml_new_tensor_3d(mc,GGML_TYPE_F32,128,128,4);
+        mb=open_buffer();
+        for(int i=0;i<5;++i)ptrs[i]=(char*)mt->data+ids[i]*plane;
+        require(ftruncate(mirror,0)==0,"truncate decode batch mirror");
+        failed=false;
+        try {ggml_dsv4f_host_weights.acquire_many(ptrs,sizes,out,5);}
+        catch(const std::runtime_error &){failed=true;}
+        require(failed,"decode batch did not read the mirror");
+        restore();
+        ggml_dsv4f_host_weights.acquire_many(ptrs,sizes,out,5);
+        for(int i=0;i<5;++i) {
+            require(!std::memcmp(out[i],expected.data()+offset+(60+ids[i])*plane,plane),"decode batch bytes");
+            ggml_dsv4f_host_weights.release(out[i]);
+        }
+        ggml_backend_buffer_free(mb);
+
+        // Sequential cold misses alternate copies. A failed mirror read must
+        // release its load reservation so a retry and background prefetch work.
+        mt=ggml_new_tensor_3d(mc,GGML_TYPE_F32,128,128,4);
+        mb=open_buffer();
+        require(ftruncate(mirror,0)==0,"truncate single decode mirror");
+        {
+            ggml_dsv4f_host_lease first(mt->data,plane);
+            require(!std::memcmp(first.data,expected.data()+offset+60*plane,plane),"single original bytes");
+        }
+        failed=false;
+        try {ggml_dsv4f_host_lease second((char*)mt->data+plane,plane);}
+        catch(const std::runtime_error &){failed=true;}
+        require(failed,"second single decode miss did not use mirror");
+        restore();
+        for(int i=1;i<4;++i) {
+            ggml_dsv4f_host_weights.prefetch((char*)mt->data+i*plane,plane);
+            ggml_dsv4f_host_lease lease((char*)mt->data+i*plane,plane);
+            require(!std::memcmp(lease.data,expected.data()+offset+(60+i)*plane,plane),"decode prefetch/retry bytes");
+        }
+        ggml_backend_buffer_free(mb);
+        ggml_free(mc);
+        close(mirror);unlink(copy.c_str());unlink(manifest.c_str());
+        unsetenv("DSV4F_MODEL_MIRRORING");
         setenv("DSV4F_PREFILL_IO_SORT","0",1);
     }
     // Packed pruning IDs address nonconsecutive original file planes in all

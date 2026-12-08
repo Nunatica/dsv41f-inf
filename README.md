@@ -132,6 +132,48 @@ Set `DSV4F_LOOP=1` to enable it (default: `0`, off).
 
 See [Looped transformer](./LOOPED_TRANSFORMER.md) for setup, runtime settings and detailed description.
 
+### Mirrored expert reads
+
+Set `DSV4F_MODEL_MIRRORING=1` to read tiered expert weights from multiple SSDs.
+The engine and `run-server.sh` default to off. The local `run-server-opt.sh`
+opts in and accepts `DSV4F_MODEL_MIRRORING=0 ./run-server-opt.sh` to disable it.
+
+Place a JSON file beside the first GGUF supplied to the loader. Replace the
+`.gguf` suffix with `.mirror.json`. When the GGUF is a symlink, use the
+directory containing the link. Keys are the original shard basenames. Each
+value lists additional byte-identical copies, with relative paths resolved
+against the JSON directory. For example, a partial manifest can contain
+
+```json
+{
+  "DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00007-of-00009.gguf": [
+    "/mnt/second-ssd/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00007-of-00009.gguf"
+  ]
+}
+```
+
+The engine divides cold prefill and pipelined preload batches by byte count
+between the original shard and its copies. Each extra copy has a persistent
+reader thread that submits Linux AIO independently. The threads are reused
+across shards. Adjacent planes can still merge into one read on each device.
+The cache publishes a batch only after all readers finish successfully.
+
+Decode batches use the same parallel readers. Individual decode cache misses
+and background prefetches select the copy with the fewest outstanding bytes,
+rotating between equally busy copies. This balances concurrent CPU/service
+reads across shards. A single plane is read from one copy, so sequential
+misses alternate devices without splitting or duplicating their payload.
+
+Unlisted shards, resident loading and external Engram tables keep their
+original paths. Look for `[dsv4f-mirror]`
+in the startup log to see which expert replicas were opened.
+
+Keep copies unchanged while serving. With mirroring enabled, a missing or
+invalid manifest, an unreadable configured expert copy, or a failed sample
+check stops loading. Startup compares file sizes and samples the beginning,
+middle and end. Verify full copies separately when preparing them. With
+mirroring off the engine does not open the manifest or any replica.
+
 ### Dynamic quantization with imatrix.
 
 Get imatrix from [here](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF/blob/main/imatrix_unsloth.gguf_file) to build your model.

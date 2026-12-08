@@ -23,6 +23,8 @@ export DSV4F_LOAD_PIPELINE_MIB=${DSV4F_LOAD_PIPELINE_MIB:-1024}
 if [[ ! $DSV4F_LOAD_PIPELINE_MIB =~ ^[0-9]{1,5}$ ]] || ((10#$DSV4F_LOAD_PIPELINE_MIB > 65536)); then
     echo 'DSV4F_LOAD_PIPELINE_MIB must be an integer in 0..65536 (0 disables pipelining).' >&2; exit 1
 fi
+export DSV4F_MODEL_MIRRORING=${DSV4F_MODEL_MIRRORING:-0}
+case "$DSV4F_MODEL_MIRRORING" in 0|1) ;; *) echo 'DSV4F_MODEL_MIRRORING must be 0 or 1.' >&2; exit 1;; esac
 export DSV4F_RAM_PRELOAD=${DSV4F_RAM_PRELOAD:-0}
 case "$DSV4F_RAM_PRELOAD" in 0|1) ;; *) echo 'DSV4F_RAM_PRELOAD must be 0 or 1.' >&2; exit 1;; esac
 for name in DSV4F_RAM_BUDGET_MIB DSV4F_RAM_RESERVE_MIB; do
@@ -330,6 +332,7 @@ if [[ ${1:-} == --dry-run ]]; then
     echo "Adaptive expert routing: $DSV4F_ADAPTIVE_ROUTING"
     echo "Adaptive expert pruning: $DSV4F_ADAPTIVE_PRUNING% routed expert memory target (differential per layer)"
     echo "Allocation/read pipeline: $DSV4F_LOAD_PIPELINE_MIB MiB (0: disabled)"
+    echo "Model mirroring: $DSV4F_MODEL_MIRRORING (tiered expert batches)"
     echo "Expert RAM preload: $DSV4F_RAM_PRELOAD (requires a positive RAM budget)"
     echo "VRAM expert-cache ceilings (MiB): total=$DSV4F_EXPERT_CACHE_MIB Q3_K=$DSV4F_V41_CACHE_Q3_MIB Q2_0=$DSV4F_V41_CACHE_Q2_MIB PTQ1_0=$DSV4F_V41_CACHE_PTQ_MIB"
     echo "VRAM headroom/guard (MiB): $DSV4F_VRAM_HEADROOM_MIB/$DSV4F_VRAM_GUARD_MIB"

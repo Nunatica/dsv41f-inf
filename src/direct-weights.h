@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <vector>
+#include <string>
 
 // Zero/unset keeps the original resident loader. Positive budgets enable Linux direct I/O.
 uint64_t dsv4f_ram_budget();
@@ -33,7 +34,8 @@ struct dsv4f_direct_tensor {
     // Packed execution plane -> original GGUF plane. Empty keeps file order.
     std::vector<int32_t> expert_ids;
 };
-ggml_backend_buffer_t dsv4f_direct_weights_buffer(const std::vector<dsv4f_direct_tensor> & tensors);
+ggml_backend_buffer_t dsv4f_direct_weights_buffer(const std::vector<dsv4f_direct_tensor> & tensors,
+        const std::vector<std::string> & file_paths = {});
 struct dsv4f_preload_result {
     uint64_t planes=0,read_bytes=0,resident_bytes=0;
     bool budget_limited=false;

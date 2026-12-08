@@ -1937,7 +1937,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 tensors.push_back({t,ml.files.at(w.idx)->file_id(),w.offs,w.idx,
                     slices==ml.expert_slices.end()?std::vector<int32_t>{}:slices->second});
             }
-            bufs.emplace_back(dsv4f_direct_weights_buffer(tensors));
+            bufs.emplace_back(dsv4f_direct_weights_buffer(tensors, ml.file_paths));
         } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {

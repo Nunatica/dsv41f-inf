@@ -591,6 +591,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
+        file_paths.emplace_back(fname);
         if (dsv4f_direct_weights_enabled() && !files.back()->has_direct_io()) {
             throw std::runtime_error("RAM-budgeted loading requires O_DIRECT support; buffered fallback refused");
         }
@@ -674,6 +675,7 @@ llama_model_loader::llama_model_loader(
 
                 const uint16_t file_idx=files.size();
                 files.emplace_back(new llama_file(fname_split, "rb", use_direct_io));
+                file_paths.emplace_back(fname_split);
                 if (dsv4f_direct_weights_enabled() && !files.back()->has_direct_io()) {
                     throw std::runtime_error("GGUF shard does not support O_DIRECT");
                 }

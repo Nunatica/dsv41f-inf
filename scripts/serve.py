@@ -122,7 +122,7 @@ def main():
                              'memory_budget_bytes': budget, 'requested_memory_budget_bytes': requested_budget, 'memory_tiers': 'resident-fit/engram-ssd' if fit else 'vram/ram/direct-ssd' if budget else 'resident',
                              'cgroup': memory_state(),
                              'engine_options': {k: child_env[k] for k in (
-                                 'DSV4F_RAM_BUDGET_MIB', 'DSV4F_RAM_RESERVE_MIB', 'DSV4F_RAM_CACHE_MIB', 'DSV4F_RAM_UNLOCK_IO', 'DSV4F_RAM_PRELOAD', 'DSV4F_LOAD_PIPELINE_MIB', 'DSV4F_ADAPTIVE_ROUTING', 'DSV4F_ADAPTIVE_PRUNING',
+                                 'DSV4F_RAM_BUDGET_MIB', 'DSV4F_RAM_RESERVE_MIB', 'DSV4F_RAM_CACHE_MIB', 'DSV4F_RAM_UNLOCK_IO', 'DSV4F_RAM_PRELOAD', 'DSV4F_MODEL_MIRRORING', 'DSV4F_LOAD_PIPELINE_MIB', 'DSV4F_ADAPTIVE_ROUTING', 'DSV4F_ADAPTIVE_PRUNING',
                                  'DSV4F_RAM_FIT', 'DSV4F_IMATRIX', 'DSV4F_FIT_RESERVE_MIB',
                                  'DSV4F_LOOP', 'DSV4F_LOOP_DIR', 'DSV4F_LOOP_PASSES', 'DSV4F_LOOP_CD_OMEGA',
                                  'DSV4F_CPU_THREADS', 'DSV4F_VRAM_HEADROOM_MIB', 'DSV4F_VRAM_GUARD_MIB', 'DSV4F_EXPERT_CACHE_MIB',

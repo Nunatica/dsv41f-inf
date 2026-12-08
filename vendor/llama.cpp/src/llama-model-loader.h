@@ -119,6 +119,7 @@ struct llama_model_loader {
     } lazy;
 
     llama_files files;
+    std::vector<std::string> file_paths; // Logical shard names, indexed like files (including skipped-split handling).
     llama_ftype ftype;
     llama_fver  fver;
 
