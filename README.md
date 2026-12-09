@@ -126,8 +126,8 @@ See [Looped transformer](./LOOPED_TRANSFORMER.md) for setup, runtime settings an
 ### Mirrored expert reads
 
 Set `DSV4F_MODEL_MIRRORING=1` to read tiered expert weights from multiple SSDs.
-The engine and `run-server.sh` default to off. The local `run-server-opt.sh`
-opts in and accepts `DSV4F_MODEL_MIRRORING=0 ./run-server-opt.sh` to disable it.
+The engine and launchers default to off. Use
+`DSV4F_MODEL_MIRRORING=1 ./run-server-opt.sh` to enable it.
 
 Place a JSON file beside the first GGUF supplied to the loader. Replace the
 `.gguf` suffix with `.mirror.json`. When the GGUF is a symlink, use the
@@ -143,17 +143,23 @@ against the JSON directory. For example, a partial manifest can contain
 }
 ```
 
-The engine divides cold prefill and pipelined preload batches by byte count
-between the original shard and its copies. Each extra copy has a persistent
-reader thread that submits Linux AIO independently. The threads are reused
-across shards. Adjacent planes can still merge into one read on each device.
-The cache publishes a batch only after all readers finish successfully.
+Each server starts with equal read shares. Pipelined preload and cold
+prefill batches then measure completed bytes and read time on each physical
+device. An exponentially weighted average of the measured service rate
+adjusts subsequent byte shares automatically. Measurements are shared across
+shards on the same device and reset when the model is loaded again. There
+are no launcher settings for distribution ratios.
 
-Decode batches use the same parallel readers. Individual decode cache misses
-and background prefetches select the copy with the fewest outstanding bytes,
-rotating between equally busy copies. This balances concurrent CPU/service
-reads across shards. A single plane is read from one copy, so sequential
-misses alternate devices without splitting or duplicating their payload.
+Each full batch sends at least one plane to every copy so a temporarily slow
+device can recover its share. Contiguous runs still merge into vectored reads.
+Extra readers use independent Linux AIO contexts, and the RAM cache publishes
+a batch only after all reads complete. Startup and periodic
+`[dsv4f-mirror-share]` logs show the initial equal shares and later estimates.
+
+Decode single reads, decode batches and background prefetches use only the
+original GGUF source. They can reuse weights already in RAM or VRAM without
+reading any file. Mirroring therefore accelerates prefill and pipelined
+preload only.
 
 Unlisted shards, resident loading and external Engram tables keep their
 original paths. Look for `[dsv4f-mirror]`

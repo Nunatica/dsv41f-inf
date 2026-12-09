@@ -20,7 +20,7 @@ case "$backend" in
     *) echo "Unknown BACKEND: $backend" >&2; exit 1;;
 esac
 cmake "${args[@]}"
-extra_targets=(dsv4f-tail-skip-test dsv4f-workspace-test dsv4f-reasoning-test dsv4f-reasoning-budget-test dsv4f-preload-pipeline-test dsv4f-load-pipeline-test dsv4f-pruning-loader-test dsv4f-adaptive-pruning-test dsv4f-routing-score-test dsv4f-prompt-cache-budget-test dsv4f-routing-table-test dsv4f-routing-warm-start-test dsv4f-routing-warm-start-gpu-test dsv4f-direct-weights-test dsv4f-tiered-inference-test dsv4f-v41-mtp-test dsv4f-lookahead-test dsv4f-engram-test dsv4f-v41-overlap-test dsv4f-q8-tile-test dsv4f-route-plan-test)
+extra_targets=(dsv4f-tail-skip-test dsv4f-workspace-test dsv4f-reasoning-test dsv4f-reasoning-budget-test dsv4f-preload-pipeline-test dsv4f-load-pipeline-test dsv4f-pruning-loader-test dsv4f-adaptive-pruning-test dsv4f-routing-score-test dsv4f-prompt-cache-budget-test dsv4f-routing-table-test dsv4f-routing-warm-start-test dsv4f-routing-warm-start-gpu-test dsv4f-direct-weights-test dsv4f-mirror-policy-test dsv4f-tiered-inference-test dsv4f-v41-mtp-test dsv4f-lookahead-test dsv4f-engram-test dsv4f-v41-overlap-test dsv4f-q8-tile-test dsv4f-route-plan-test)
 extra_targets+=(dsv4f-resident-fit-test)
 extra_targets+=(dsv4f-export-fit)
 extra_targets+=(dsv4f-v41-loop-test dsv4f-v41-loop-inference-test)

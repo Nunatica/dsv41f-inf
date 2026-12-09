@@ -308,16 +308,11 @@ int main() {
         }
         unsetenv("DSV4F_LOAD_PIPELINE_MIB");
         ggml_backend_buffer_free(mb);
-        // Decode batches also use both replicas and drain failures.
+        // Decode batches must stay on the primary even with an unusable mirror.
         mt=ggml_new_tensor_3d(mc,GGML_TYPE_F32,128,128,4);
         mb=open_buffer();
         for(int i=0;i<5;++i)ptrs[i]=(char*)mt->data+ids[i]*plane;
         require(ftruncate(mirror,0)==0,"truncate decode batch mirror");
-        failed=false;
-        try {ggml_dsv4f_host_weights.acquire_many(ptrs,sizes,out,5);}
-        catch(const std::runtime_error &){failed=true;}
-        require(failed,"decode batch did not read the mirror");
-        restore();
         ggml_dsv4f_host_weights.acquire_many(ptrs,sizes,out,5);
         for(int i=0;i<5;++i) {
             require(!std::memcmp(out[i],expected.data()+offset+(60+ids[i])*plane,plane),"decode batch bytes");
@@ -325,8 +320,8 @@ int main() {
         }
         ggml_backend_buffer_free(mb);
 
-        // Sequential cold misses alternate copies. A failed mirror read must
-        // release its load reservation so a retry and background prefetch work.
+        restore();
+        // Singles and background prefetch must also ignore the truncated mirror.
         mt=ggml_new_tensor_3d(mc,GGML_TYPE_F32,128,128,4);
         mb=open_buffer();
         require(ftruncate(mirror,0)==0,"truncate single decode mirror");
@@ -334,17 +329,13 @@ int main() {
             ggml_dsv4f_host_lease first(mt->data,plane);
             require(!std::memcmp(first.data,expected.data()+offset+60*plane,plane),"single original bytes");
         }
-        failed=false;
-        try {ggml_dsv4f_host_lease second((char*)mt->data+plane,plane);}
-        catch(const std::runtime_error &){failed=true;}
-        require(failed,"second single decode miss did not use mirror");
-        restore();
         for(int i=1;i<4;++i) {
             ggml_dsv4f_host_weights.prefetch((char*)mt->data+i*plane,plane);
             ggml_dsv4f_host_lease lease((char*)mt->data+i*plane,plane);
             require(!std::memcmp(lease.data,expected.data()+offset+(60+i)*plane,plane),"decode prefetch/retry bytes");
         }
         ggml_backend_buffer_free(mb);
+        restore();
         ggml_free(mc);
         close(mirror);unlink(copy.c_str());unlink(manifest.c_str());
         unsetenv("DSV4F_MODEL_MIRRORING");

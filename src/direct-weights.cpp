@@ -1,4 +1,6 @@
 #include "direct-weights.h"
+#include "mirror-policy.h"
+#include <atomic>
 #include "resident-fit.h"
 #include "nlohmann/json.hpp"
 #include "ggml-backend-impl.h"
@@ -30,6 +32,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -232,6 +235,32 @@ public:
     }
 };
 
+// Share learning across shard files on the same physical block device.
+struct mirror_device {
+    std::string key;
+    std::mutex mutex;
+    dsv4f_mirror_speed speed;
+    explicit mirror_device(std::string key):key(std::move(key)){}
+    dsv4f_mirror_speed snapshot() {
+        std::lock_guard<std::mutex> lock(mutex);return speed;
+    }
+    void observe(uint64_t bytes,uint64_t ns) {
+        std::lock_guard<std::mutex> lock(mutex);speed.observe(bytes,ns);
+    }
+};
+std::string mirror_device_key(int fd) {
+    struct stat st{};
+    if(fstat(fd,&st))throw std::runtime_error("cannot stat mirror device");
+    const std::string partition=std::to_string(major(st.st_dev))+":"+std::to_string(minor(st.st_dev));
+    std::error_code error;
+    auto path=std::filesystem::canonical("/sys/dev/block/"+partition,error);
+    if(!error) {
+        if(std::filesystem::exists(path/"partition",error))path=path.parent_path();
+        std::ifstream device(path/"dev");
+        std::string key;if(device>>key)return key;
+    }
+    return partition; // Non-block-backed test files and restricted sysfs.
+}
 struct source {
     std::unique_ptr<region> address;
     struct span {
@@ -246,47 +275,28 @@ struct source {
     std::vector<int> fds;
     std::map<int, std::vector<int>> replicas; // Stable for the lifetime of all spans and in-flight reads.
     std::vector<std::unique_ptr<mirror_reader>> readers;
-    // Single-plane decode misses arrive from CPU and prefetch workers.
-    // Share load across shards, selecting the least busy copy by queued bytes.
-    std::mutex read_mutex;
-    std::vector<uint64_t> read_bytes;
-    size_t next_reader=0;
+    std::map<std::string,std::shared_ptr<mirror_device>> devices;
+    std::map<int,std::shared_ptr<mirror_device>> fd_devices;
+    std::atomic<uint64_t> mirror_batches{0};
+    void register_device(int fd) {
+        auto key=mirror_device_key(fd);
+        auto & device=devices[key];
+        if(!device)device=std::make_shared<mirror_device>(key);
+        fd_devices.emplace(fd,device);
+    }
     bool closing=false;
     size_t prefetches=0;
     uint64_t sequence=0;
-    ~source(){readers.clear();for(int fd:fds)close(fd);}
-};
-class single_read {
-    source & owner;
-    const size_t bytes;
-    size_t lane=0;
-    bool mirrored=false;
-public:
-    int fd;
-    single_read(source & owner, const source::span & span, size_t bytes)
-        : owner(owner), bytes(bytes), fd(span.fd) {
-        if (!span.replicas || span.replicas->size()<2) return;
-        std::lock_guard<std::mutex> lock(owner.read_mutex);
-        const size_t count=span.replicas->size();
-        if(owner.read_bytes.size()<count)owner.read_bytes.resize(count);
-        lane=owner.next_reader%count;
-        for(size_t i=1;i<count;++i) {
-            const size_t candidate=(owner.next_reader+i)%count;
-            if(owner.read_bytes[candidate]<owner.read_bytes[lane])lane=candidate;
+    ~source(){
+        readers.clear();
+        for(auto & item:devices) {
+            const auto sample=item.second->snapshot();
+            if(sample.samples)std::fprintf(stderr,"[dsv4f-mirror-device] device=%s bytes=%llu read_ms=%.3f samples=%llu rate_gib_s=%.3f\n",
+                item.first.c_str(),(unsigned long long)sample.bytes,sample.ns/1e6,
+                (unsigned long long)sample.samples,sample.bytes_per_ns*1e9/(1ull<<30));
         }
-        owner.read_bytes[lane]+=bytes;
-        owner.next_reader=(lane+1)%count;
-        fd=(*span.replicas)[lane];
-        mirrored=true;
+        for(int fd:fds)close(fd);
     }
-    ~single_read() {
-        if(!mirrored)return;
-        std::lock_guard<std::mutex> lock(owner.read_mutex);
-        GGML_ASSERT(owner.read_bytes[lane]>=bytes);
-        owner.read_bytes[lane]-=bytes;
-    }
-    single_read(const single_read &)=delete;
-    single_read & operator=(const single_read &)=delete;
 };
 struct load {
     std::unique_ptr<region> storage;
@@ -468,8 +478,7 @@ const void * acquire_impl(const void * ptr,size_t n,bool preload) {
     }
     auto storage=std::make_unique<region>(total);
     if(!unlocked_io()) {
-        single_read selected(*owner,span,total);
-        read_aligned(selected.fd,storage->data,total,offset-delta,delta+n);
+        read_aligned(span.fd,storage->data,total,offset-delta,delta+n);
         const void * output=(char*)storage->data+delta;
         c.ages.push_back(key);
         entry e;e.storage=std::move(storage);e.pointer=output;e.users=1;e.bytes=n;e.owner=owner;e.routing=span.routing;e.expert=int(local/span.expert);e.age=std::prev(c.ages.end());
@@ -480,7 +489,7 @@ const void * acquire_impl(const void * ptr,size_t n,bool preload) {
     auto request=std::make_shared<load>();request->storage=std::move(storage);request->owner=owner;
     c.loads.emplace(key,request);c.reserved+=total;
     lock.unlock();
-    try {single_read selected(*owner,span,total);read_aligned(selected.fd,request->storage->data,total,offset-delta,delta+n);}
+    try {read_aligned(span.fd,request->storage->data,total,offset-delta,delta+n);}
     catch(...) {request->error=std::current_exception();}
     lock.lock();c.reserved-=total;
     if(request->error) {
@@ -613,6 +622,23 @@ read_metrics read_lane(const batch_read * reads,size_t count,bool ordered) {
     return metrics;
 }
 
+read_metrics read_mirror_lane(const batch_read * reads,size_t count,bool ordered) {
+    const auto start=std::chrono::steady_clock::now();
+    const auto result=read_lane(reads,count,ordered);
+    const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-start).count();
+    // A lane can contain spans from more than one shard. Normally these share
+    // a device. Attribute each device's bytes over this lane's service interval.
+    std::map<std::shared_ptr<mirror_device>,uint64_t> bytes;
+    for(size_t i=0;i<count;++i) {
+        const auto & devices=reads[i].request->owner->fd_devices;
+        const auto found=devices.find(reads[i].fd);
+        if(found!=devices.end())bytes[found->second]+=reads[i].bytes;
+    }
+    for(auto & item:bytes)item.first->observe(item.second,elapsed);
+    return result;
+}
+
 read_metrics read_batch(const batch_read * reads, size_t count, bool ordered=false) {
     if (count < 2 || std::none_of(reads, reads+count, [](const batch_read & r){return r.replicas != nullptr;}))
         return read_lane(reads, count, ordered);
@@ -630,19 +656,28 @@ read_metrics read_batch(const batch_read * reads, size_t count, bool ordered=fal
         uint64_t total = 0;
         while (end < count && sorted[end].fd == sorted[begin].fd)
             total += sorted[end++].bytes;
-        const size_t n = files ? std::min(files->size(), end-begin) : 1;
-        if (lanes.size() < n) lanes.resize(n);
-        uint64_t done = 0;
-        size_t lane = 0;
-        for (size_t i = begin; i < end; ++i) {
-            auto & r = sorted[i];
-            // Split at the nearest plane boundary, reserving at least one
-            // plane for each remaining copy.
-            if (i != begin && lane+1 < n &&
-                (done+r.bytes/2 >= total*(lane+1)/n || end-i == n-lane-1))
-                ++lane;
-            if (files) r.fd = (*files)[lane];
-            done += r.bytes;
+        const size_t n=files?std::min(files->size(),end-begin):1;
+        if(lanes.size()<n)lanes.resize(n);
+        std::vector<size_t> sizes;std::vector<double> rates(n,1.);
+        for(size_t i=begin;i<end;++i)sizes.push_back(sorted[i].bytes);
+        auto * owner=sorted[begin].request->owner;
+        if(files)for(size_t i=0;i<n;++i)
+            rates[i]=owner->fd_devices.at((*files)[i])->snapshot().bytes_per_ns;
+        const auto weights=dsv4f_mirror_weights(rates);
+        const auto assignment=dsv4f_mirror_partition(sizes,weights);
+        if(files) {
+            const uint64_t batch=++owner->mirror_batches;
+            if(batch==1 || batch%128==0) {
+                const double sum=std::accumulate(weights.begin(),weights.end(),0.);
+                for(size_t i=0;i<n;++i)
+                    std::fprintf(stderr,"[dsv4f-mirror-share] batch=%llu device=%s share=%.4f rate_gib_s=%.3f\n",
+                        (unsigned long long)batch,owner->fd_devices.at((*files)[i])->key.c_str(),
+                        weights[i]/sum,rates[i]*1e9/(1ull<<30));
+            }
+        }
+        for(size_t i=begin;i<end;++i) {
+            auto & r=sorted[i];const size_t lane=assignment[i-begin];
+            if(files)r.fd=(*files)[lane];
             lanes[lane].push_back(std::move(r));
         }
         begin = end;
@@ -657,10 +692,10 @@ read_metrics read_batch(const batch_read * reads, size_t count, bool ordered=fal
             const auto & lane = lanes[i];
             auto & reader = lane.front().request->owner->readers.at(i-1);
             pending.push_back(reader->submit([data=lane.data(), size=lane.size(), ordered] {
-                return read_lane(data, size, ordered);
+                return read_mirror_lane(data, size, ordered);
             }));
         }
-        result = read_lane(lanes[0].data(), lanes[0].size(), ordered);
+        result = read_mirror_lane(lanes[0].data(), lanes[0].size(), ordered);
     } catch (...) { error = std::current_exception(); }
 
     // Drain every submitted read before the caller can release storage or
@@ -890,7 +925,7 @@ void acquire_many_impl(const void * const * pointers,const size_t * sizes,const 
             request->transient=scan && c.used-c.transient_used+c.reserved-c.transient_reserved+total>resident_cap;
             c.loads.emplace(key,request);c.reserved+=total;tickets[i].request=request;
             if(request->transient)c.transient_reserved+=total;
-            reads.push_back({key,request,span.fd,offset-delta,delta,total,delta+n,span.replicas});
+            reads.push_back({key,request,span.fd,offset-delta,delta,total,delta+n,scan ? span.replicas : nullptr});
         }
     } catch(...) {
         const auto error=std::current_exception();for(const auto & r:reads)fail(r,error);
@@ -1261,6 +1296,7 @@ ggml_backend_buffer_t dsv4f_direct_weights_buffer(const std::vector<dsv4f_direct
             if(fd<0)throw std::runtime_error(std::string("cannot open O_DIRECT weight source: ")+std::strerror(errno));
             owner->fds.push_back(fd);opened[t.fd]=fd;
             if (!mirrors.empty()) {
+                owner->register_device(fd);
                 const auto shard = std::filesystem::path(file_paths.at(t.file_index)).filename().string();
                 const auto it = mirrors.find(shard);
                 if (it != mirrors.end()) {
@@ -1271,6 +1307,7 @@ ggml_backend_buffer_t dsv4f_direct_weights_buffer(const std::vector<dsv4f_direct
                         if (copy < 0) throw std::runtime_error("cannot open mirror " + replica.string() + ": " + std::strerror(errno));
                         owner->fds.push_back(copy);
                         check_replica(fd, copy, replica);
+                        owner->register_device(copy);
                         if (owner->readers.size() < files.size())
                             owner->readers.emplace_back(std::make_unique<mirror_reader>());
                         files.push_back(copy);
@@ -1286,6 +1323,8 @@ ggml_backend_buffer_t dsv4f_direct_weights_buffer(const std::vector<dsv4f_direct
             ggml_dsv4f_routing_bind(t.tensor),t.expert_ids,copies == owner->replicas.end() ? nullptr : &copies->second});
         at+=rounded(ggml_nbytes(t.tensor));
     }
+    if(!owner->replicas.empty())
+        std::fprintf(stderr,"[dsv4f-mirror] policy=adaptive initial=equal decode=primary devices=%zu\n",owner->devices.size());
     if (!mirrors.empty() && owner->replicas.empty())
         std::fprintf(stderr, "[dsv4f-mirror] no matching expert shards in this buffer, using originals\n");
     auto & c=pool();
