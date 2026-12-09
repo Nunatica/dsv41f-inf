@@ -169,6 +169,10 @@ int main(int argc, char ** argv) {
             ggml_dsv4f_host_weights.acquire=host_acquire;ggml_dsv4f_host_weights.release=host_release;
             ggml_dsv4f_host_weights.acquire_many=ggml_dsv4f_host_weights.acquire_prefill=host_many;
             ggml_dsv4f_host_weights.resident_many=host_present;ggml_dsv4f_host_weights.discard=host_discard;
+            if(std::getenv("DSV4F_TEST_PINNED_DENY")) {
+                ggml_dsv4f_host_weights.reserve_runtime=[](size_t)->void *{return nullptr;};
+                ggml_dsv4f_host_weights.release_runtime=[](void *){};
+            }
         }
     }
     setenv("GGML_CUDA_MOE_CACHE","0",1);

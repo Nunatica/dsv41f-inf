@@ -156,6 +156,16 @@ foreach(mode IN ITEMS tiered tiered-q3 tiered-q2)
         ENVIRONMENT "DSV4F_MTP=0;DSV4F_PREFILL_GROUP_LEASE=1;DSV4F_PREFILL_BATCH_IO=1;DSV4F_PREFILL_IO_SORT=1;DSV4F_PREFILL_IO_PIPELINE=1"
         TIMEOUT 240)
 endforeach()
+foreach(mode IN ITEMS tiered tiered-q3 tiered-q2)
+    add_test(NAME gpu-prefill-pinned-${mode}-parity COMMAND dsv4f-prefill-test ${mode})
+    set_tests_properties(gpu-prefill-pinned-${mode}-parity PROPERTIES
+        ENVIRONMENT "DSV4F_MTP=0;DSV4F_TAIL_SKIP=0;DSV4F_PREFILL_IO_PIPELINE=1;DSV4F_PREFILL_PINNED_STAGING=1"
+        TIMEOUT 240)
+endforeach()
+add_test(NAME gpu-prefill-pinned-denied-parity COMMAND dsv4f-prefill-test tiered)
+set_tests_properties(gpu-prefill-pinned-denied-parity PROPERTIES
+    ENVIRONMENT "DSV4F_MTP=0;DSV4F_TAIL_SKIP=0;DSV4F_PREFILL_IO_PIPELINE=1;DSV4F_PREFILL_PINNED_STAGING=1;DSV4F_TEST_PINNED_DENY=1"
+    TIMEOUT 240)
 add_executable(dsv4f-budget-test tests/budget.cpp)
 target_include_directories(dsv4f-budget-test PRIVATE vendor/llama.cpp/ggml/src)
 add_test(NAME vram-cache-budget COMMAND dsv4f-budget-test)

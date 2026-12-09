@@ -174,6 +174,11 @@ struct ggml_dsv4f_host_weights_api {
     // Hand a plane to the GPU cache. Live CPU/DMA leases remain valid, but
     // its RAM copy is removed at the last release (or immediately if idle).
     void (*discard)(const void *, size_t);
+    // Reserve process-RAM headroom before a backend allocation. Release the
+    // token after pages become resident (RSS then accounts for the allocation).
+    // A null token denies the optional allocation.
+    void * (*reserve_runtime)(size_t);
+    void (*release_runtime)(void *);
 };
 #ifdef __cplusplus
 extern "C" {

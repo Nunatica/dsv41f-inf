@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <deque>
 #include <future>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -60,13 +61,36 @@ bool pipelined_host_reads() {
     return mode<0?ggml_dsv4f_host_weights.resident_many!=nullptr:mode!=0;
 }
 
+bool pinned_staging_enabled() {
+    const char * v=std::getenv("DSV4F_PREFILL_PINNED_STAGING");
+    if(!v || !std::strcmp(v,"0"))return false;
+    if(!std::strcmp(v,"1"))return true;
+    throw std::runtime_error("DSV4F_PREFILL_PINNED_STAGING must be 0 or 1");
+}
+
+struct pinned_host_slot {
+    char * data=nullptr;
+    std::mutex mutex;
+    std::condition_variable available;
+    bool busy=false;
+    void take() {
+        std::unique_lock<std::mutex> lock(mutex);
+        available.wait(lock,[&]{return !busy;});busy=true;
+    }
+    void release() {
+        {std::lock_guard<std::mutex> lock(mutex);busy=false;}
+        available.notify_one();
+    }
+};
+
 // Unconsumed jobs own only RAM leases. Their cleanup never calls HIP/CUDA,
 // including when a worker exception or graph teardown abandons a future.
 struct prepared_host_reads {
     void (*release)(const void *);
-    std::vector<const void *> pointers,held;
+    std::vector<const void *> pointers,held,packed;
+    std::function<void()> recycle;
     explicit prepared_host_reads(void (*r)(const void *)):release(r){}
-    ~prepared_host_reads(){for(const void * p:held)release(p);}
+    ~prepared_host_reads(){for(const void * p:held)release(p);if(recycle)recycle();}
 };
 class prefill_io_worker {
     using task=std::packaged_task<std::unique_ptr<prepared_host_reads>()>;
@@ -87,15 +111,27 @@ public:
     ~prefill_io_worker(){
         {std::lock_guard<std::mutex> lock(mutex);stopping=true;}ready.notify_all();worker.join();
     }
-    auto submit(std::vector<const void *> pointers,std::vector<size_t> sizes) {
+    auto stage(std::future<std::unique_ptr<prepared_host_reads>> reads,
+               std::vector<size_t> sizes,
+               std::function<void(prepared_host_reads &,const std::vector<size_t> &)> pack) {
+        task work([reads=std::move(reads),sizes=std::move(sizes),pack=std::move(pack)]() mutable {
+            auto result=reads.get();pack(*result,sizes);return result;
+        });
+        auto future=work.get_future();
+        {std::lock_guard<std::mutex> lock(mutex);queue.push_back(std::move(work));}
+        ready.notify_one();return future;
+    }
+    auto submit(std::vector<const void *> pointers,std::vector<size_t> sizes,
+                std::function<void(prepared_host_reads &,const std::vector<size_t> &)> pack={}) {
         const auto acquire=scan_host_reads() && ggml_dsv4f_host_weights.acquire_prefill?
             ggml_dsv4f_host_weights.acquire_prefill:ggml_dsv4f_host_weights.acquire_many;
         const auto release=ggml_dsv4f_host_weights.release;
-        task work([p=std::move(pointers),n=std::move(sizes),acquire,release]() mutable {
+        task work([p=std::move(pointers),n=std::move(sizes),acquire,release,pack=std::move(pack)]() mutable {
             auto result=std::make_unique<prepared_host_reads>(release);
             result->pointers=std::move(p);result->held.resize(result->pointers.size());
             try{acquire(result->pointers.data(),n.data(),result->held.data(),result->pointers.size());}
             catch(...){result->held.clear();throw;}
+            if(pack)pack(*result,n);
             return result;
         });
         auto future=work.get_future();
@@ -111,15 +147,18 @@ class prefill_host_leases {
     struct retired {
         void (*release)(const void *);
         std::vector<const void *> pointers;
+        std::function<void()> recycle;
     };
     bool grouped;
     cudaStream_t copy;
     void (*release_fn)(const void *)=ggml_dsv4f_host_weights.release;
     std::vector<const void *> held;
-    std::vector<const void *> prepared;
+    std::vector<const void *> prepared,data;
+    std::function<void()> recycle;
     static void release_callback(void * opaque) {
         std::unique_ptr<retired> batch((retired *)opaque);
         for(const void * p:batch->pointers)batch->release(p);
+        if(batch->recycle)batch->recycle();
     }
     void release_now() {
         for(const void * p:held)release_fn(p);
@@ -134,7 +173,7 @@ public:
     ~prefill_host_leases(){
         // An acquire/allocation exception must not unpin sources of already
         // queued copies. Normal retirement transfers ownership to the callback.
-        if(!held.empty()){CUDA_CHECK(cudaStreamSynchronize(copy));release_now();}
+        if(!held.empty() || recycle){CUDA_CHECK(cudaStreamSynchronize(copy));release_now();if(recycle)recycle();}
     }
     void prepare(const std::vector<const void *> & pointers,const std::vector<size_t> & sizes) {
         GGML_ASSERT(grouped && held.empty() && ggml_dsv4f_host_weights.acquire_many);
@@ -143,16 +182,19 @@ public:
             ggml_dsv4f_host_weights.acquire_prefill:ggml_dsv4f_host_weights.acquire_many;
         try{acquire(pointers.data(),sizes.data(),held.data(),pointers.size());}
         catch(...){held.clear();prepared.clear();throw;}
+        data=held;
     }
     void adopt(std::unique_ptr<prepared_host_reads> reads) {
         GGML_ASSERT(grouped && held.empty() && release_fn==reads->release);
         prepared=std::move(reads->pointers);held=std::move(reads->held);
         reads->held.clear();
+        data=reads->packed.empty()?held:std::move(reads->packed);
+        recycle=std::move(reads->recycle);
     }
     const void * acquire(const void * p,size_t n) {
         if(!prepared.empty()) {
             const auto it=std::find(prepared.begin(),prepared.end(),p);
-            GGML_ASSERT(it!=prepared.end());return held[size_t(it-prepared.begin())];
+            GGML_ASSERT(it!=prepared.end());return data[size_t(it-prepared.begin())];
         }
         if(!ggml_dsv4f_host_weights.acquire)return p;
         const void * actual=ggml_dsv4f_host_weights.acquire(p,n);
@@ -163,9 +205,9 @@ public:
         CUDA_CHECK(cudaStreamSynchronize(stream));release_now();
     }
     void retire(cudaStream_t stream) {
-        if(held.empty())return;
+        if(held.empty() && !recycle)return;
         if(!grouped){CUDA_CHECK(cudaStreamSynchronize(stream));release_now();return;}
-        auto batch=std::make_unique<retired>();batch->release=release_fn;batch->pointers=std::move(held);
+        auto batch=std::make_unique<retired>();batch->release=release_fn;batch->pointers=std::move(held);batch->recycle=std::move(recycle);
         auto * raw=batch.release();
         const auto status=cudaLaunchHostFunc(stream,release_callback,raw);
         if(status!=cudaSuccess){CUDA_CHECK(cudaStreamSynchronize(stream));release_callback(raw);CUDA_CHECK(status);}
@@ -181,7 +223,40 @@ struct prefill_state {
     int32_t * host = nullptr;
     size_t capacity = 0;
     bool announced = false;
-    std::unique_ptr<prefill_io_worker> reader;
+    std::unique_ptr<prefill_io_worker> reader,packer;
+    pinned_host_slot staging[2];
+    size_t staging_capacity=0;
+    bool reserve_staging(size_t bytes) {
+        // The entire ring stays bounded even with an unusually large group.
+        if(bytes>size_t(512)*1024*1024)return false;
+        if(bytes<=staging_capacity)return true;
+        // Layer entry synchronized all prior consumers. No reader tasks remain.
+        for(auto & slot:staging){if(slot.data)CUDA_CHECK(cudaFreeHost(slot.data));slot.data=nullptr;}
+        staging_capacity=0;
+        auto release=ggml_dsv4f_host_weights.release_runtime;
+        void * token=nullptr;
+        if(ggml_dsv4f_host_weights.reserve_runtime) {
+            token=ggml_dsv4f_host_weights.reserve_runtime(2*bytes);
+            if(!token)return false;
+        }
+        struct reservation_guard {
+            void * token;void (*release)(void *);
+            ~reservation_guard(){if(token)release(token);}
+        } reservation{token,release};
+        for(auto & slot:staging) {
+            const auto status=cudaMallocHost((void **)&slot.data,bytes);
+            if(status!=cudaSuccess) {
+                (void)cudaGetLastError();
+                for(auto & allocated:staging){if(allocated.data)CUDA_CHECK(cudaFreeHost(allocated.data));allocated.data=nullptr;}
+                return false;
+            }
+            // Populate before releasing the reservation so RSS replaces it.
+            std::memset(slot.data,0,bytes);
+        }
+        staging_capacity=bytes;
+        std::fprintf(stderr,"[dsv4f-prefill-pinned] ring=2 slot_mib=%.2f total_mib=%.2f\n",bytes/1048576.,2*bytes/1048576.);
+        return true;
+    }
     explicit prefill_state(int dev) : device(dev) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking));
         CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
@@ -192,6 +267,7 @@ struct prefill_state {
     }
     ~prefill_state() {
         reader.reset();
+        packer.reset();
         ggml_cuda_set_device(device);
         if (pending) CUDA_CHECK(cudaEventSynchronize(done));
         CUDA_CHECK(cudaStreamSynchronize(copy));
@@ -202,6 +278,7 @@ struct prefill_state {
         CUDA_CHECK(cudaStreamDestroy(copy));
         CUDA_CHECK(cudaEventDestroy(done));
         if (host) CUDA_CHECK(cudaFreeHost(host));
+        for(auto & slot:staging)if(slot.data)CUDA_CHECK(cudaFreeHost(slot.data));
     }
     void reserve(size_t count) {
         if (count <= capacity) return;
@@ -348,7 +425,10 @@ void ggml_cuda_dsv4f_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * node
     uint64_t copied = 0;
     const bool pipeline=pipelined_host_reads() && batched_host_reads() && grouped_host_leases() &&
         ggml_dsv4f_host_weights.acquire_many;
+    const bool pinned=pipeline && pinned_staging_enabled() &&
+        state.reserve_staging(size_t(group)*(g->nb[2]+u->nb[2]+d->nb[2]));
     if(pipeline && !state.reader)state.reader=std::make_unique<prefill_io_worker>();
+    if(pinned && !state.packer)state.packer=std::make_unique<prefill_io_worker>();
     using prepared_future=std::future<std::unique_ptr<prepared_host_reads>>;
     std::vector<prepared_future> prepared(groups);
     struct pending_reads_guard {
@@ -358,15 +438,41 @@ void ggml_cuda_dsv4f_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * node
     auto requests=[&](int gi,std::vector<const void *> & pointers,std::vector<size_t> & sizes) {
         const int first=gi*group,count=std::min(group,int(active.size())-first);
         pointers.reserve(3*size_t(count));sizes.reserve(3*size_t(count));
-        for(const auto * tensor:{g,u,d})for(int j=0;j<count;++j) {
-            if(cached && cache_plan.resident[first+j])continue;
+        auto append=[&](const ggml_tensor * tensor,int j) {
+            if(cached && cache_plan.resident[first+j])return;
             pointers.push_back((const char*)tensor->data+size_t(active[first+j])*tensor->nb[2]);
             sizes.push_back(tensor->nb[2]);
+        };
+        if(pinned && cached) {
+            // Match the cache's gate/up/down layout for one DMA per expert.
+            for(int j=0;j<count;++j)for(const auto * tensor:{g,u,d})append(tensor,j);
+        } else {
+            for(const auto * tensor:{g,u,d})for(int j=0;j<count;++j)append(tensor,j);
         }
     };
     auto submit=[&](int gi) {
         std::vector<const void *> pointers;std::vector<size_t> sizes;requests(gi,pointers,sizes);
-        prepared[gi]=state.reader->submit(std::move(pointers),std::move(sizes));
+        std::function<void(prepared_host_reads &,const std::vector<size_t> &)> pack;
+        if(pinned) {
+            auto * slot=&state.staging[gi%2];
+            pack=[slot](prepared_host_reads & reads,const std::vector<size_t> & sizes) {
+                slot->take();
+                // Ownership follows the prepared job, then the H2D callback.
+                reads.recycle=[slot]{slot->release();};
+                reads.packed.resize(reads.held.size());
+                size_t at=0;
+                for(size_t i=0;i<reads.held.size();++i) {
+                    reads.packed[i]=slot->data+at;
+                    std::memcpy(slot->data+at,reads.held[i],sizes[i]);at+=sizes[i];
+                }
+                for(const void * p:reads.held)reads.release(p);
+                reads.held.clear();
+            };
+        }
+        if(pinned) {
+            auto reads=state.reader->submit(std::move(pointers),sizes);
+            prepared[gi]=state.packer->stage(std::move(reads),std::move(sizes),std::move(pack));
+        } else prepared[gi]=state.reader->submit(std::move(pointers),std::move(sizes));
     };
     if(pipeline)for(int gi=0;gi<std::min(2,groups);++gi)submit(gi);
     auto upload = [&](int gi) {
@@ -389,12 +495,20 @@ void ggml_cuda_dsv4f_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * node
                 const void * gl=leases.acquire((const char*)g->data+expert*g->nb[2],g->nb[2]);
                 const void * ul=leases.acquire((const char*)u->data+expert*u->nb[2],u->nb[2]);
                 const void * dl=leases.acquire((const char*)d->data+expert*d->nb[2],d->nb[2]);
-                CUDA_CHECK(cudaMemcpyAsync(target, gl,
-                    g->nb[2], cudaMemcpyHostToDevice, state.copy));
-                CUDA_CHECK(cudaMemcpyAsync(target+cache_plan.up_offset, ul,
-                    u->nb[2], cudaMemcpyHostToDevice, state.copy));
-                CUDA_CHECK(cudaMemcpyAsync(target+cache_plan.down_offset, dl,
-                    d->nb[2], cudaMemcpyHostToDevice, state.copy));
+                if(pinned && cache_plan.up_offset==g->nb[2] &&
+                   cache_plan.down_offset==g->nb[2]+u->nb[2]) {
+                    GGML_ASSERT((const char *)ul==(const char *)gl+g->nb[2] &&
+                                (const char *)dl==(const char *)ul+u->nb[2]);
+                    CUDA_CHECK(cudaMemcpyAsync(target,gl,g->nb[2]+u->nb[2]+d->nb[2],
+                                               cudaMemcpyHostToDevice,state.copy));
+                } else {
+                    CUDA_CHECK(cudaMemcpyAsync(target, gl,
+                        g->nb[2], cudaMemcpyHostToDevice, state.copy));
+                    CUDA_CHECK(cudaMemcpyAsync(target+cache_plan.up_offset, ul,
+                        u->nb[2], cudaMemcpyHostToDevice, state.copy));
+                    CUDA_CHECK(cudaMemcpyAsync(target+cache_plan.down_offset, dl,
+                        d->nb[2], cudaMemcpyHostToDevice, state.copy));
+                }
                 leases.copied(state.copy);
                 copied += g->nb[2]+u->nb[2]+d->nb[2];
             }

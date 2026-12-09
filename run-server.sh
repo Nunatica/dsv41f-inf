@@ -210,6 +210,8 @@ export DSV4F_PREFILL_BATCH_IO=${DSV4F_PREFILL_BATCH_IO:-1}
 prefill_io_default=0
 if ((ram_budget_mib)); then prefill_io_default=1; fi
 export DSV4F_PREFILL_IO_SORT=${DSV4F_PREFILL_IO_SORT:-$prefill_io_default}
+export DSV4F_PREFILL_PINNED_STAGING=${DSV4F_PREFILL_PINNED_STAGING:-1}
+case "$DSV4F_PREFILL_PINNED_STAGING" in 0|1) ;; *) echo 'DSV4F_PREFILL_PINNED_STAGING must be 0 or 1.' >&2; exit 1;; esac
 export DSV4F_PREFILL_IO_PIPELINE=${DSV4F_PREFILL_IO_PIPELINE:-$prefill_io_default}
 for name in DSV4F_PREFILL_IO_SORT DSV4F_PREFILL_IO_PIPELINE; do
     case "${!name}" in 0|1) ;; *) echo "$name must be 0 or 1." >&2; exit 1;; esac

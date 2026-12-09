@@ -1227,6 +1227,13 @@ dsv4f_direct_io_stats dsv4f_direct_read_compact(const dsv4f_direct_request * req
     }
     return {uint64_t(ranges.size()),uint64_t(total)};
 }
+namespace {
+void * reserve_backend_runtime(size_t bytes) {
+    auto token=std::make_unique<dsv4f_ram_reservation>(bytes);
+    return *token ? token.release() : nullptr;
+}
+void release_backend_runtime(void * token) {delete static_cast<dsv4f_ram_reservation *>(token);}
+}
 ggml_backend_buffer_t dsv4f_direct_weights_buffer(const std::vector<dsv4f_direct_tensor> & tensors,
         const std::vector<std::string> & file_paths) {
     const auto mirrors = model_mirrors(file_paths);
@@ -1293,5 +1300,7 @@ ggml_backend_buffer_t dsv4f_direct_weights_buffer(const std::vector<dsv4f_direct
     ggml_dsv4f_host_weights.acquire_prefill=acquire_prefill;ggml_dsv4f_host_weights.statistics=statistics;
     ggml_dsv4f_host_weights.resident_many=resident_many;ggml_dsv4f_host_weights.discard=discard;
     std::fprintf(stderr,"[dsv4f-ram] O_DIRECT expert source: %.2f GiB on SSD, process budget %.2f GiB, cache ceiling %.2f GiB, io_lock=%s\n",bytes/double(1ull<<30),dsv4f_ram_budget()/double(1ull<<30),c.limit()/double(1ull<<30),unlocked_io()?"released":"held");
+    ggml_dsv4f_host_weights.reserve_runtime=reserve_backend_runtime;
+    ggml_dsv4f_host_weights.release_runtime=release_backend_runtime;
     owner.release();return b;
 }
